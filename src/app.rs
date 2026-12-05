@@ -483,10 +483,22 @@ impl App {
 
     /// Notice displays that were connected, removed or changed since the
     /// overlay was placed, and follow the display it is on.
-    fn refresh_displays(&mut self, window: &winit::window::Window) {
+    fn refresh_displays(&mut self, window: &winit::window::Window, ctx: &egui::Context) {
         const EVERY: Duration = Duration::from_secs(1);
-        let due = self.next_display || self.displays_checked.is_none_or(|at| at.elapsed() >= EVERY);
-        if !self.placed || !due {
+        const REFIT_EVERY: Duration = Duration::from_millis(250);
+        if !self.placed {
+            return;
+        }
+        // Windows resizes a window by itself when its display's scaling
+        // changes; the display stays the same but the overlay no longer covers it.
+        let misfit = self.display_area.is_some_and(|area| !fits(window, area));
+        let since = self.displays_checked.map(|at| at.elapsed());
+        let due =
+            self.next_display || since.is_none_or(|elapsed| elapsed >= EVERY || (misfit && elapsed >= REFIT_EVERY));
+        if !due {
+            if misfit {
+                ctx.request_repaint_after(REFIT_EVERY);
+            }
             return;
         }
         self.displays_checked = Some(Instant::now());
@@ -499,9 +511,15 @@ impl App {
         match current {
             Some((index, monitor)) => {
                 self.display_index = index;
-                if self.wanted_display.is_none() && Some(area_of(monitor)) != self.display_area {
+                if self.wanted_display.is_some() {
+                    // About to move anyway.
+                } else if Some(area_of(monitor)) != self.display_area {
                     // Same display, new resolution or position: fit the overlay to it again.
                     self.wanted_display = Some(index);
+                } else if misfit {
+                    // Only the window is off: put it back without disturbing the drawing.
+                    fit(window, area_of(monitor));
+                    ctx.request_repaint_after(REFIT_EVERY);
                 }
             }
             // The display is gone; `place` falls back to the primary one.
@@ -522,7 +540,7 @@ impl App {
 
     /// Put the overlay on a display: at startup and when asked to move.
     fn place(&mut self, window: &winit::window::Window, ctx: &egui::Context) {
-        self.refresh_displays(window);
+        self.refresh_displays(window, ctx);
         if self.placed && self.wanted_display.is_none() {
             return;
         }
@@ -539,15 +557,7 @@ impl App {
             .unwrap_or(0)
             .min(monitors.len() - 1);
         let monitor = &monitors[index];
-        let size = monitor.size();
-        if let Some(hwnd) = hwnd(window) {
-            platform::square_borderless(hwnd);
-        }
-        window.set_outer_position(monitor.position());
-        // One pixel short of the full display: a window that covers it exactly
-        // is treated as a fullscreen app, which can silence notifications and
-        // break transparency on some graphics drivers.
-        let _ = window.request_inner_size(winit::dpi::PhysicalSize::new(size.width, size.height.saturating_sub(1)));
+        fit(window, area_of(monitor));
         self.placed = true;
         ctx.request_repaint();
         self.display_index = index;
@@ -710,7 +720,9 @@ impl App {
         // a tool was used, or the toolbar clicked, a moment ago. This is about
         // the keyboard only; the pointer may well still rest on the toolbar.
         if !wants_capture
-            && !ctx.egui_wants_keyboard_input()
+            // Only typing keeps the keyboard here; a toolbar button that
+            // happens to hold egui's focus (after Tab, say) does not.
+            && !ctx.text_edit_focused()
             && !ctx.egui_is_using_pointer()
             && self.script.is_none()
             && ctx.input(|i| i.focused)
@@ -828,6 +840,33 @@ fn display_key(monitor: &winit::monitor::MonitorHandle, index: usize) -> String 
 fn area_of(monitor: &winit::monitor::MonitorHandle) -> (i32, i32, u32, u32) {
     let (at, size) = (monitor.position(), monitor.size());
     (at.x, at.y, size.width, size.height)
+}
+
+/// The size the overlay takes on a display of the given size: one pixel short
+/// of all of it. A window that covers a display exactly is treated as a
+/// fullscreen app, which can silence notifications and break transparency on
+/// some graphics drivers.
+fn overlay_size(width: u32, height: u32) -> winit::dpi::PhysicalSize<u32> {
+    winit::dpi::PhysicalSize::new(width, height.saturating_sub(1))
+}
+
+/// Make the overlay cover the display at `area`.
+fn fit(window: &winit::window::Window, (x, y, width, height): (i32, i32, u32, u32)) {
+    if let Some(hwnd) = hwnd(window) {
+        platform::square_borderless(hwnd);
+    }
+    window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
+    let _ = window.request_inner_size(overlay_size(width, height));
+}
+
+/// Whether the overlay still covers the display at `area` the way `fit` left it.
+fn fits(window: &winit::window::Window, (x, y, width, height): (i32, i32, u32, u32)) -> bool {
+    if window.is_minimized() == Some(true) {
+        // Nothing to fit while it is put away.
+        return true;
+    }
+    let in_place = window.outer_position().is_ok_and(|at| (at.x, at.y) == (x, y));
+    in_place && window.inner_size() == overlay_size(width, height)
 }
 
 /// The native handle of the overlay window.

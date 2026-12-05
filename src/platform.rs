@@ -15,9 +15,9 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RWIN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowThreadProcessId, HWND_TOPMOST,
-    IsIconic, IsWindow, IsWindowVisible, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetWindowPos,
+    GetClassNameW, GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowThreadProcessId,
+    HWND_TOPMOST, IsIconic, IsWindow, IsWindowVisible, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetWindowPos,
 };
 
 /// Cursor position in physical virtual-desktop pixels.
@@ -187,13 +187,27 @@ fn foreground() -> (isize, bool) {
     }
 }
 
+/// Whether `window` is a taskbar. A click on the tray icon puts the taskbar
+/// in front for a moment; it is not what the user was working in.
+fn is_taskbar(window: isize) -> bool {
+    let mut name = [0u16; 64];
+    // SAFETY: the buffer is valid for the length passed; a stale handle yields length 0.
+    let len = unsafe { GetClassNameW(window as _, name.as_mut_ptr(), name.len() as i32) };
+    let name = String::from_utf16_lossy(&name[..len.max(0) as usize]);
+    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+}
+
+/// Remember `window` as the one to give the keyboard back to, if it is another app's.
+fn remember_foreground((window, ours): (isize, bool)) {
+    if !ours && window != 0 && !is_taskbar(window) {
+        OTHER_FOREGROUND.store(window, Ordering::Relaxed);
+    }
+}
+
 /// Remember which app has the keyboard focus, so it can get it back later.
 /// Call this before the overlay takes the focus for itself.
 pub fn note_foreground() {
-    let (window, ours) = foreground();
-    if !ours && window != 0 {
-        OTHER_FOREGROUND.store(window, Ordering::Relaxed);
-    }
+    remember_foreground(foreground());
 }
 
 /// Hand the keyboard focus back to the app that had it before the overlay, if
@@ -237,9 +251,7 @@ pub fn keep_on_top(hwnd: isize) {
                 // Our tray menu is open; it has to stay above the overlay.
                 continue;
             }
-            if !ours && window != 0 {
-                OTHER_FOREGROUND.store(window, Ordering::Relaxed);
-            }
+            remember_foreground((window, ours));
             raise_to_top(hwnd);
         }
     };

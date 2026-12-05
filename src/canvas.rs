@@ -606,6 +606,7 @@ impl Canvas {
                         if next.dist(last) < 0.4 {
                             return;
                         }
+                        let mut whole_stroke_changed = false;
                         if let Some(force) = self.pen_force
                             && !*real_pressure
                             && !*highlighter
@@ -615,11 +616,16 @@ impl Canvas {
                             // switch over and let the start of the stroke share it.
                             *real_pressure = true;
                             points.iter_mut().for_each(|p| p.pressure = force);
+                            whole_stroke_changed = true;
                         }
                         points.push(StrokePoint { pos: next, pressure: self.pen_force.unwrap_or(0.5) });
-                        // Only the tail changes: the last few samples are re-smoothed.
-                        let tail = &points[points.len().saturating_sub(4)..];
-                        Bounds::of(tail.iter().map(|p| p.pos)).map(|b| b.expand(obj.ink_reach() + 2.0))
+                        if whole_stroke_changed {
+                            None
+                        } else {
+                            // Only the tail changes: the last few samples are re-smoothed.
+                            let tail = &points[points.len().saturating_sub(4)..];
+                            Bounds::of(tail.iter().map(|p| p.pos)).map(|b| b.expand(obj.ink_reach() + 2.0))
+                        }
                     }
                     Shape::Rect { a, b } | Shape::Diamond { a, b } | Shape::Ellipse { a, b } => {
                         *b = if shift { snap_square(*a, pos) } else { pos };
