@@ -301,6 +301,29 @@ pub fn normalise(bindings: &mut Bindings) {
     }
 }
 
+/// What a key press means while a hotkey is being recorded in Settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recorded {
+    /// Stop recording and keep the old binding.
+    Keep,
+    /// Leave the action without a hotkey.
+    Clear,
+    Bind(Hotkey),
+    /// Not usable as a hotkey; keep listening.
+    Ignore,
+}
+
+/// Interpret a key press made while recording. `win` says whether a Windows key is held.
+pub fn record(key: Key, mods: egui::Modifiers, win: bool) -> Recorded {
+    if key == Key::Escape {
+        Recorded::Keep
+    } else if matches!(key, Key::Backspace | Key::Delete) && mods.is_none() && !win {
+        Recorded::Clear
+    } else {
+        Hotkey::from_press(key, mods, win).map_or(Recorded::Ignore, Recorded::Bind)
+    }
+}
+
 /// The action bound to a bare key press while the overlay has keyboard focus:
 /// the binding's key without its modifiers. Quitting always takes the full
 /// combination; a stray letter must not close the app.
@@ -440,6 +463,21 @@ mod tests {
         assert_eq!(b[&Action::Eraser], None, "duplicate binding is dropped");
         assert_eq!(b[&Action::Undo], None, "an explicitly cleared binding stays cleared");
         assert_eq!(b[&Action::Line], Action::Line.default_hotkey());
+    }
+
+    #[test]
+    fn recording_tells_clearing_from_binding() {
+        let none = egui::Modifiers::NONE;
+        assert_eq!(record(Key::Escape, none, false), Recorded::Keep);
+        assert_eq!(record(Key::Delete, none, false), Recorded::Clear);
+        assert_eq!(record(Key::Backspace, none, false), Recorded::Clear);
+        // With a modifier held, Delete is a key like any other.
+        assert_eq!(record(Key::Delete, none, true), Recorded::Bind(Hotkey::parse("Win+Delete").unwrap()));
+        assert_eq!(
+            record(Key::Delete, egui::Modifiers::CTRL, false),
+            Recorded::Bind(Hotkey::parse("Ctrl+Delete").unwrap())
+        );
+        assert_eq!(record(Key::P, none, false), Recorded::Ignore);
     }
 
     #[test]

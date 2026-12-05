@@ -91,11 +91,15 @@ enum Gesture {
         /// Where the press landed relative to `grab`, so the corner does not
         /// jump to the pointer when the drag starts.
         offset: Pt,
+        /// Which handle is held, clockwise from the top left.
+        corner: usize,
         originals: Vec<Arc<Object>>,
     },
     Shot {
         start: Pt,
         cur: Pt,
+        /// The pointer has travelled far enough for this to be a drag.
+        dragged: bool,
     },
     Laser,
 }
@@ -173,11 +177,13 @@ enum Input {
 /// How far (logical px) a press may travel and still count as a click.
 const CLICK_SLOP: f32 = 6.0;
 
-/// What a finished screenshot drag asks for: `Some(None)` is the whole display,
-/// `Some(Some(area))` a region, and `None` nothing (a sliver too thin to mean anything).
-fn shot_request(start: Pt, end: Pt) -> Option<Option<Bounds>> {
+/// What a finished screenshot gesture asks for: `Some(None)` is the whole display,
+/// `Some(Some(area))` a region, and `None` nothing (a sliver too thin to mean
+/// anything). `dragged` says whether the pointer ever left the click's slop:
+/// a drag that ends where it began is still a drag, not a click.
+fn shot_request(start: Pt, end: Pt, dragged: bool) -> Option<Option<Bounds>> {
     let area = Bounds::from_points(start, end);
-    if start.dist(end) < CLICK_SLOP {
+    if !dragged {
         Some(None)
     } else if area.width() >= CLICK_SLOP && area.height() >= CLICK_SLOP {
         Some(Some(area))
@@ -202,10 +208,10 @@ fn resize_factors(anchor: Pt, grab: Pt, pointer: Pt, uniform: bool) -> (f32, f32
     (keep(sx), keep(sy))
 }
 
-/// The resize cursor for a corner handle: it points along the diagonal
-/// between the grabbed corner and the one opposite.
-fn resize_cursor(anchor: Pt, grab: Pt) -> CursorIcon {
-    if (grab.x - anchor.x) * (grab.y - anchor.y) >= 0.0 { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw }
+/// The resize cursor for a corner handle, counted clockwise from the top
+/// left: it points along the diagonal through that corner.
+fn resize_cursor(corner: usize) -> CursorIcon {
+    if corner.is_multiple_of(2) { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw }
 }
 
 fn pt(p: Pos2) -> Pt {
@@ -532,15 +538,15 @@ impl Canvas {
                     needs_focus: true,
                 });
             }
-            Tool::Screenshot => self.gesture = Gesture::Shot { start: pos, cur: pos },
+            Tool::Screenshot => self.gesture = Gesture::Shot { start: pos, cur: pos, dragged: false },
             Tool::Select => self.begin_select(f.doc, pos, shift),
         }
     }
 
     fn begin_select(&mut self, doc: &mut Document, pos: Pt, shift: bool) {
-        if let Some((anchor, grab)) = self.handle_at(doc, pos) {
+        if let Some((anchor, grab, corner)) = self.handle_at(doc, pos) {
             let originals = doc.objects().iter().filter(|o| self.selection.contains(&o.id)).cloned().collect();
-            self.gesture = Gesture::Resize { anchor, grab, offset: pos - grab, originals };
+            self.gesture = Gesture::Resize { anchor, grab, offset: pos - grab, corner, originals };
             return;
         }
         let in_selection_box = doc.bounds_of(&self.selection).is_some_and(|b| b.expand(SELECTION_PAD).contains(pos));
@@ -568,8 +574,9 @@ impl Canvas {
         }
     }
 
-    /// Corner handle under `pos`: returns (opposite corner, grabbed corner).
-    fn handle_at(&self, doc: &Document, pos: Pt) -> Option<(Pt, Pt)> {
+    /// Corner handle under `pos`: returns (opposite corner, grabbed corner,
+    /// which handle it is, clockwise from the top left).
+    fn handle_at(&self, doc: &Document, pos: Pt) -> Option<(Pt, Pt, usize)> {
         let b = doc.bounds_of(&self.selection)?;
         let padded = b.expand(SELECTION_PAD);
         let corners = [
@@ -580,8 +587,9 @@ impl Canvas {
         ];
         corners
             .into_iter()
-            .find(|(handle, _, _)| handle.dist(pos) <= HANDLE_REACH)
-            .map(|(_, grab, anchor)| (anchor, grab))
+            .enumerate()
+            .find(|(_, (handle, _, _))| handle.dist(pos) <= HANDLE_REACH)
+            .map(|(corner, (_, grab, anchor))| (anchor, grab, corner))
     }
 
     fn update_gesture(&mut self, f: &mut Frame, pos: Pt, shift: bool) {
@@ -627,7 +635,11 @@ impl Canvas {
                 self.mark_live(dirty);
             }
             Gesture::Erase => self.erase_sweep(f.doc, prev, pos, f.settings.eraser_size * 0.5),
-            Gesture::Marquee { cur, .. } | Gesture::Shot { cur, .. } => *cur = pos,
+            Gesture::Marquee { cur, .. } => *cur = pos,
+            Gesture::Shot { start, cur, dragged } => {
+                *cur = pos;
+                *dragged |= start.dist(pos) >= CLICK_SLOP;
+            }
             Gesture::Laser => self.laser.push(LaserPoint { pos, born: Instant::now(), first: false }),
             Gesture::Move { last } => {
                 let delta = pos - *last;
@@ -643,7 +655,7 @@ impl Canvas {
                 f.doc.modify_raw(&self.lifted, |o| o.translate(delta));
                 self.mark_moved(f.doc, before);
             }
-            Gesture::Resize { anchor, grab, offset, originals } => {
+            Gesture::Resize { anchor, grab, offset, originals, .. } => {
                 let anchor = *anchor;
                 let (sx, sy) = resize_factors(anchor, *grab, pos - *offset, shift);
                 let originals = originals.clone();
@@ -720,8 +732,8 @@ impl Canvas {
                     doc.discard_checkpoint_if_unchanged();
                 }
             }
-            Gesture::Shot { start, cur } => {
-                if let Some(region) = shot_request(start, cur) {
+            Gesture::Shot { start, cur, dragged } => {
+                if let Some(region) = shot_request(start, cur, dragged) {
                     events.push(CanvasEvent::Shot(region));
                 }
             }
@@ -851,16 +863,15 @@ impl Canvas {
         }
 
         if drawing_enabled {
-            // egui decides whether a press landed on the canvas or on the UI
-            // above it. It does not report a press that is released within the
-            // same frame as a drag, so a quick tap is recognised here.
-            let press = inputs.iter().position(|i| matches!(i, Input::Press(..)));
-            let tapped = press.is_some_and(|at| inputs[at..].contains(&Input::Release)) && resp.hovered();
-            let mut may_begin = resp.drag_started() || tapped;
+            // A press belongs to the canvas when nothing of the UI (toolbar,
+            // panels, the text editor) lies over the spot it landed on. Each
+            // press is routed by its own position: several presses and
+            // releases can arrive in one frame, which egui's per-frame drag
+            // state cannot tell apart.
+            let on_canvas = |pos: Pt| ctx.layer_id_at(p2(pos)).is_none_or(|layer| layer == resp.layer_id);
             for (n, input) in inputs.iter().enumerate() {
                 match *input {
-                    Input::Press(pos, force) if may_begin && !self.is_busy() => {
-                        may_begin = false;
+                    Input::Press(pos, force) if !self.is_busy() && on_canvas(pos) => {
                         self.pressed = true;
                         self.pen_force = force;
                         if f.tool != Tool::Text {
@@ -1109,7 +1120,7 @@ impl Canvas {
                 painter.rect_filled(r, CornerRadius::ZERO, theme::with_alpha(theme::SELECTION, 0.10));
                 painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, theme::SELECTION), StrokeKind::Middle);
             }
-            Gesture::Shot { start, cur } => {
+            Gesture::Shot { start, cur, .. } => {
                 paint_shot_selection(painter, ctx, screen, rect_of(&Bounds::from_points(*start, *cur)))
             }
             _ => {}
@@ -1164,11 +1175,11 @@ impl Canvas {
             Tool::Select => {
                 let p = pt(pos);
                 let resizing = match &self.gesture {
-                    Gesture::Resize { anchor, grab, .. } => Some((*anchor, *grab)),
-                    _ => self.handle_at(f.doc, p),
+                    Gesture::Resize { corner, .. } => Some(*corner),
+                    _ => self.handle_at(f.doc, p).map(|(_, _, corner)| corner),
                 };
-                let icon = if let Some((anchor, grab)) = resizing {
-                    resize_cursor(anchor, grab)
+                let icon = if let Some(corner) = resizing {
+                    resize_cursor(corner)
                 } else if f.doc.hit_test(p, PICK_TOLERANCE).is_some() {
                     CursorIcon::Move
                 } else {
@@ -1279,7 +1290,10 @@ mod tests {
     use super::*;
     use eframe::egui::{Modifiers, TouchDeviceId, TouchId, TouchPhase};
 
-    /// Run one frame of the canvas without a window.
+    /// Where the tests' stand-in for the toolbar sits.
+    const BAR: Rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(60.0, 600.0));
+
+    /// Run one frame of the canvas, with a toolbar-like area over its left edge, without a window.
     fn frame(
         ctx: &egui::Context,
         canvas: &mut Canvas,
@@ -1297,6 +1311,9 @@ mod tests {
         let mut out = Vec::new();
         let _ = ctx.run_ui(raw, |ui| {
             out = canvas.show(ui, Frame { doc: &mut *doc, tool, settings: &settings, interactive: true });
+            egui::Area::new(egui::Id::new("bar")).fixed_pos(BAR.min).show(ui.ctx(), |ui| {
+                ui.allocate_exact_size(BAR.size(), Sense::click());
+            });
         });
         out
     }
@@ -1333,6 +1350,34 @@ mod tests {
         frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![button(at, true), button(at, false)]);
         assert_eq!(doc.objects().len(), 1);
         assert!(!canvas.is_busy());
+    }
+
+    #[test]
+    fn a_press_on_the_ui_never_starts_a_gesture() {
+        let (on_bar, on_canvas) = (pos2(30.0, 300.0), pos2(300.0, 200.0));
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(on_bar, Tool::Screenshot);
+        // A quick click on the toolbar, and the pointer is over the canvas by the time the frame runs.
+        let quick = vec![button(on_bar, true), button(on_bar, false), Event::PointerMoved(on_canvas)];
+        let events = frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, quick);
+        assert!(events.is_empty(), "a click on the toolbar must not take a screenshot");
+        // The same with the button still held when the frame runs.
+        let events =
+            frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![Event::PointerMoved(on_bar), button(on_bar, true)]);
+        assert!(events.is_empty() && !canvas.is_busy());
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![Event::PointerMoved(on_canvas), button(on_canvas, false)]);
+        assert!(doc.objects().is_empty());
+    }
+
+    #[test]
+    fn a_release_and_the_next_press_in_one_frame_are_two_strokes() {
+        let (a, b, c, d) = (pos2(100.0, 100.0), pos2(160.0, 100.0), pos2(300.0, 300.0), pos2(360.0, 300.0));
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(a, Tool::Pen);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![button(a, true)]);
+        let busy = vec![Event::PointerMoved(b), button(b, false), Event::PointerMoved(c), button(c, true)];
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, busy);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![Event::PointerMoved(d), button(d, false)]);
+        let starts: Vec<Pt> = doc.objects().iter().map(|o| o.geometry_bounds().min).collect();
+        assert_eq!(starts, [pt(a), pt(c)]);
     }
 
     #[test]
@@ -1383,12 +1428,25 @@ mod tests {
     #[test]
     fn screenshot_drag_is_a_click_a_region_or_nothing() {
         let start = Pt::new(100.0, 100.0);
-        assert_eq!(shot_request(start, Pt::new(102.0, 101.0)), Some(None));
-        let region = shot_request(start, Pt::new(300.0, 250.0)).unwrap().unwrap();
+        assert_eq!(shot_request(start, Pt::new(102.0, 101.0), false), Some(None));
+        let region = shot_request(start, Pt::new(300.0, 250.0), true).unwrap().unwrap();
         assert_eq!((region.width(), region.height()), (200.0, 150.0));
         // A long, thin drag is neither a click nor a usable region.
-        assert_eq!(shot_request(start, Pt::new(400.0, 102.0)), None);
-        assert_eq!(shot_request(start, Pt::new(101.0, 400.0)), None);
+        assert_eq!(shot_request(start, Pt::new(400.0, 102.0), true), None);
+        assert_eq!(shot_request(start, Pt::new(101.0, 400.0), true), None);
+        // Nor is a drag that came back to where it started.
+        assert_eq!(shot_request(start, Pt::new(101.0, 101.0), true), None);
+    }
+
+    #[test]
+    fn a_screenshot_drag_that_returns_to_its_start_is_not_a_click() {
+        let (start, far) = (pos2(300.0, 200.0), pos2(500.0, 400.0));
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(start, Tool::Screenshot);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![button(start, true)]);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![Event::PointerMoved(far)]);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![Event::PointerMoved(start)]);
+        let events = frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![button(start, false)]);
+        assert!(events.is_empty());
     }
 
     #[test]
@@ -1408,11 +1466,11 @@ mod tests {
 
     #[test]
     fn each_corner_gets_the_cursor_of_its_diagonal() {
-        let (nw, ne, se, sw) = (Pt::new(0.0, 0.0), Pt::new(9.0, 0.0), Pt::new(9.0, 9.0), Pt::new(0.0, 9.0));
-        assert_eq!(resize_cursor(nw, se), CursorIcon::ResizeNwSe);
-        assert_eq!(resize_cursor(se, nw), CursorIcon::ResizeNwSe);
-        assert_eq!(resize_cursor(sw, ne), CursorIcon::ResizeNeSw);
-        assert_eq!(resize_cursor(ne, sw), CursorIcon::ResizeNeSw);
+        // Clockwise from the top left. A flat selection (a horizontal line) has
+        // no diagonal of its own, so the handle decides, not the geometry.
+        let cursors: Vec<CursorIcon> = (0..4).map(resize_cursor).collect();
+        let (nwse, nesw) = (CursorIcon::ResizeNwSe, CursorIcon::ResizeNeSw);
+        assert_eq!(cursors, [nwse, nesw, nwse, nesw]);
     }
 
     #[test]

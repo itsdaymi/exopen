@@ -102,6 +102,8 @@ pub struct App {
     displays_checked: Option<Instant>,
     start_display: Option<usize>,
     wanted_display: Option<usize>,
+    /// "Next display" was asked for; resolved against the displays connected right then.
+    next_display: bool,
     placed: bool,
 
     pub canvas: Canvas,
@@ -119,6 +121,8 @@ pub struct App {
     pub hotkeys: HotkeyManager,
     /// Action whose hotkey is being recorded in Settings.
     pub recording: Option<Action>,
+    /// Whether a Windows key was held the last time recording looked.
+    pub recording_win: bool,
     /// The logo shown in the settings window, loaded on first use.
     pub logo: Option<egui::TextureHandle>,
     /// Set when a panel already handled this frame's key presses.
@@ -172,6 +176,7 @@ impl App {
             displays_checked: None,
             start_display: options.display,
             wanted_display: None,
+            next_display: false,
             placed: false,
             canvas: Canvas::new(),
             panel: Panel::None,
@@ -183,6 +188,7 @@ impl App {
             left_ui_at: None,
             hotkeys,
             recording: None,
+            recording_win: false,
             logo: None,
             keys_consumed: false,
             watch: Watch::spawn(wake),
@@ -461,13 +467,8 @@ impl App {
                     self.toast(hint);
                 }
             }
-            Action::NextDisplay => {
-                if self.display_count > 1 {
-                    self.wanted_display = Some((self.display_index + 1) % self.display_count);
-                } else {
-                    self.toast("Only one display is connected");
-                }
-            }
+            // Which display is "next" is settled in `place`, from the displays connected at that moment.
+            Action::NextDisplay => self.next_display = true,
             Action::Settings => {
                 self.ghost = false;
                 if self.panel != Panel::Settings {
@@ -484,7 +485,8 @@ impl App {
     /// overlay was placed, and follow the display it is on.
     fn refresh_displays(&mut self, window: &winit::window::Window) {
         const EVERY: Duration = Duration::from_secs(1);
-        if !self.placed || self.displays_checked.is_some_and(|at| at.elapsed() < EVERY) {
+        let due = self.next_display || self.displays_checked.is_none_or(|at| at.elapsed() >= EVERY);
+        if !self.placed || !due {
             return;
         }
         self.displays_checked = Some(Instant::now());
@@ -508,6 +510,13 @@ impl App {
                 self.placed = false;
             }
             None => {}
+        }
+        if std::mem::take(&mut self.next_display) {
+            if monitors.len() > 1 {
+                self.wanted_display = Some((self.display_index + 1) % monitors.len());
+            } else {
+                self.toast("Only one display is connected");
+            }
         }
     }
 
@@ -545,6 +554,12 @@ impl App {
         self.display_count = monitors.len();
         self.display_area = Some(area_of(monitor));
         self.displays_checked = Some(Instant::now());
+        // Settle whatever is in progress on the display being left (a held
+        // eraser, a half-typed text) while its drawing is still at hand.
+        if let Some(doc) = self.docs.get_mut(&self.display) {
+            let painter = ctx.layer_painter(LayerId::background());
+            self.canvas.interrupt(doc, &self.settings, &painter);
+        }
         self.display = display_key(monitor, index);
         self.canvas.reset();
         self.hittest = None;
@@ -692,9 +707,11 @@ impl App {
         }
         // Once the overlay has nothing left to do with the keyboard, the app
         // underneath gets it back: a game or a video must not go deaf because
-        // a tool was used, or the toolbar clicked, a moment ago.
-        if !hit
+        // a tool was used, or the toolbar clicked, a moment ago. This is about
+        // the keyboard only; the pointer may well still rest on the toolbar.
+        if !wants_capture
             && !ctx.egui_wants_keyboard_input()
+            && !ctx.egui_is_using_pointer()
             && self.script.is_none()
             && ctx.input(|i| i.focused)
             && let Some(hwnd) = window.and_then(hwnd)

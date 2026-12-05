@@ -98,8 +98,9 @@ impl Settings {
 
     /// Load settings, falling back to defaults when the file is missing or unreadable.
     pub fn load(path: &Path) -> Self {
-        let mut settings = match std::fs::read_to_string(path) {
-            Ok(text) => serde_json::from_str::<Settings>(&text).unwrap_or_else(|_| {
+        // Read as bytes: a file that is not even valid text is kept as well.
+        let mut settings = match std::fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<Settings>(&bytes).unwrap_or_else(|_| {
                 // The defaults are about to be saved over a file somebody may
                 // have edited by hand; keep a copy of what was there.
                 let _ = std::fs::copy(path, Self::backup_path(path));
@@ -197,7 +198,11 @@ mod tests {
         Settings::default().save(&path).unwrap();
         let backup = Settings::backup_path(&path);
         assert_eq!(backup.file_name().unwrap(), "settings.json.bad");
-        assert_eq!(std::fs::read_to_string(backup).unwrap(), "{ not json");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), "{ not json");
+        // The same for a file that is not text at all.
+        std::fs::write(&path, [0xff, 0xfe, 0x00, 0x7b]).unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        assert_eq!(std::fs::read(&backup).unwrap(), [0xff, 0xfe, 0x00, 0x7b]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 

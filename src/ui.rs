@@ -2,12 +2,12 @@
 
 use crate::app::{App, Board, ColorTarget, Panel, edit};
 use crate::canvas::Tool;
-use crate::hotkeys::{Action, Hotkey};
+use crate::hotkeys::{self, Action, Recorded};
 use crate::model::{Color, Edges, FillStyle, FontFamily, Shape, Sloppiness, StrokeStyle};
 use crate::settings::FadeTime;
 use crate::theme::{self, c32, with_alpha};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Event, FontId, Id, Key, Layout, Order, Painter, Pos2, Rect, Response,
+    self, Align, Align2, Color32, CornerRadius, Event, FontId, Id, Layout, Order, Painter, Pos2, Rect, Response,
     RichText, Sense, Shape as EShape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
@@ -767,6 +767,13 @@ fn settings_window(app: &mut App, ctx: &egui::Context, screen: Rect) {
     // Record a new hotkey before any widget sees the key press.
     if let Some(action) = app.recording {
         app.keys_consumed = true;
+        // The Windows key reaches us only as key state. A chord can be over
+        // before the frame that handles it, so look at it often while
+        // recording and count the previous look as well.
+        let win_now = crate::platform::win_key_down();
+        let win = win_now || app.recording_win;
+        app.recording_win = win_now;
+        ctx.request_repaint_after(std::time::Duration::from_millis(30));
         let press = ctx.input(|i| {
             i.events.iter().find_map(|e| match e {
                 Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
@@ -774,23 +781,23 @@ fn settings_window(app: &mut App, ctx: &egui::Context, screen: Rect) {
             })
         });
         if let Some((key, mods)) = press {
-            let mut finished = true;
-            if key == Key::Escape {
-                // Keep the old binding.
-            } else if matches!(key, Key::Backspace | Key::Delete) && mods.is_none() {
-                app.settings.hotkeys.insert(action, None);
-            } else if let Some(hk) = Hotkey::from_press(key, mods, crate::platform::win_key_down()) {
-                // A combination can only belong to one action.
-                for other in Action::ALL {
-                    if other != action && app.settings.hotkeys.get(&other) == Some(&Some(hk)) {
-                        app.settings.hotkeys.insert(other, None);
-                    }
+            let recorded = hotkeys::record(key, mods, win);
+            match recorded {
+                Recorded::Keep | Recorded::Ignore => {}
+                Recorded::Clear => {
+                    app.settings.hotkeys.insert(action, None);
                 }
-                app.settings.hotkeys.insert(action, Some(hk));
-            } else {
-                finished = false;
+                Recorded::Bind(hk) => {
+                    // A combination can only belong to one action.
+                    for other in Action::ALL {
+                        if other != action && app.settings.hotkeys.get(&other) == Some(&Some(hk)) {
+                            app.settings.hotkeys.insert(other, None);
+                        }
+                    }
+                    app.settings.hotkeys.insert(action, Some(hk));
+                }
             }
-            if finished {
+            if recorded != Recorded::Ignore {
                 app.recording = None;
                 app.hotkeys.apply(&app.settings.hotkeys);
                 app.touch_settings();
