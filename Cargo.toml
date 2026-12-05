@@ -1,0 +1,40 @@
+[package]
+name = "exopen"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Draw on top of your desktop: an open-source screen annotation overlay with hand-drawn shapes."
+license = "MIT"
+repository = "https://github.com/itsdaymi/exopen"
+readme = "README.md"
+keywords = ["annotation", "overlay", "drawing", "whiteboard", "screenshot"]
+categories = ["graphics", "gui"]
+
+[dependencies]
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"] }
+dirs = "7.0.0"
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts"] }
+egui-phosphor = "0.13"
+global-hotkey = "0.11.0"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
+tray-icon = "0.28.0"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_UI_HiDpi", "Win32_System_SystemInformation", "Win32_Security"] }
+winit = { version = "0.30", default-features = false }
+
+[build-dependencies]
+winresource = "0.1"
+
+# The rasteriser and UI are far too slow unoptimised to judge by feel.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.dev]
+opt-level = 1
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
