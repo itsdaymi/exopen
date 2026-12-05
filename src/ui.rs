@@ -7,7 +7,7 @@ use crate::model::{Color, Edges, FillStyle, FontFamily, Shape, Sloppiness, Strok
 use crate::settings::FadeTime;
 use crate::theme::{self, c32, with_alpha};
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, Event, FontId, Id, Layout, Order, Painter, Pos2, Rect, Response,
+    self, Align, Align2, Color32, CornerRadius, Event, FontId, Id, Key, Layout, Order, Painter, Pos2, Rect, Response,
     RichText, Sense, Shape as EShape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 use egui_phosphor::regular as icon;
@@ -774,34 +774,35 @@ fn settings_window(app: &mut App, ctx: &egui::Context, screen: Rect) {
         let win = win_now || app.recording_win;
         app.recording_win = win_now;
         ctx.request_repaint_after(std::time::Duration::from_millis(30));
-        let press = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
-                _ => None,
-            })
+        let presses: Vec<(Key, egui::Modifiers)> = ctx.input(|i| {
+            i.events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Key { key, pressed: true, repeat: false, modifiers, .. } => Some((*key, *modifiers)),
+                    _ => None,
+                })
+                .collect()
         });
-        if let Some((key, mods)) = press {
-            let recorded = hotkeys::record(key, mods, win);
-            match recorded {
-                Recorded::Keep | Recorded::Ignore => {}
-                Recorded::Clear => {
-                    app.settings.hotkeys.insert(action, None);
-                }
-                Recorded::Bind(hk) => {
-                    // A combination can only belong to one action.
-                    for other in Action::ALL {
-                        if other != action && app.settings.hotkeys.get(&other) == Some(&Some(hk)) {
-                            app.settings.hotkeys.insert(other, None);
-                        }
+        let recorded = hotkeys::record_any(presses, win);
+        match recorded {
+            Recorded::Keep | Recorded::Ignore => {}
+            Recorded::Clear => {
+                app.settings.hotkeys.insert(action, None);
+            }
+            Recorded::Bind(hk) => {
+                // A combination can only belong to one action.
+                for other in Action::ALL {
+                    if other != action && app.settings.hotkeys.get(&other) == Some(&Some(hk)) {
+                        app.settings.hotkeys.insert(other, None);
                     }
-                    app.settings.hotkeys.insert(action, Some(hk));
                 }
+                app.settings.hotkeys.insert(action, Some(hk));
             }
-            if recorded != Recorded::Ignore {
-                app.recording = None;
-                app.hotkeys.apply(&app.settings.hotkeys);
-                app.touch_settings();
-            }
+        }
+        if recorded != Recorded::Ignore {
+            app.recording = None;
+            app.hotkeys.apply(&app.settings.hotkeys);
+            app.touch_settings();
         }
     }
 

@@ -187,14 +187,17 @@ fn foreground() -> (isize, bool) {
     }
 }
 
-/// Whether `window` is a taskbar. A click on the tray icon puts the taskbar
-/// in front for a moment; it is not what the user was working in.
+/// Whether `window` belongs to the taskbar: the bar itself or the flyout with
+/// the hidden tray icons. A click on the tray icon puts one of them in front
+/// for a moment; it is not what the user was working in.
 fn is_taskbar(window: isize) -> bool {
+    const TASKBAR_CLASSES: [&str; 4] =
+        ["Shell_TrayWnd", "Shell_SecondaryTrayWnd", "NotifyIconOverflowWindow", "TopLevelWindowForOverflowXamlIsland"];
     let mut name = [0u16; 64];
     // SAFETY: the buffer is valid for the length passed; a stale handle yields length 0.
     let len = unsafe { GetClassNameW(window as _, name.as_mut_ptr(), name.len() as i32) };
     let name = String::from_utf16_lossy(&name[..len.max(0) as usize]);
-    name == "Shell_TrayWnd" || name == "Shell_SecondaryTrayWnd"
+    TASKBAR_CLASSES.contains(&name.as_str())
 }
 
 /// Remember `window` as the one to give the keyboard back to, if it is another app's.

@@ -324,6 +324,17 @@ pub fn record(key: Key, mods: egui::Modifiers, win: bool) -> Recorded {
     }
 }
 
+/// Interpret all key presses of one frame made while recording: the first one
+/// that means something decides. A modifier and its key can arrive together,
+/// and the modifier alone means nothing.
+pub fn record_any(presses: impl IntoIterator<Item = (Key, egui::Modifiers)>, win: bool) -> Recorded {
+    presses
+        .into_iter()
+        .map(|(key, mods)| record(key, mods, win))
+        .find(|recorded| *recorded != Recorded::Ignore)
+        .unwrap_or(Recorded::Ignore)
+}
+
 /// The action bound to a bare key press while the overlay has keyboard focus:
 /// the binding's key without its modifiers. Quitting always takes the full
 /// combination; a stray letter must not close the app.
@@ -478,6 +489,13 @@ mod tests {
             Recorded::Bind(Hotkey::parse("Ctrl+Delete").unwrap())
         );
         assert_eq!(record(Key::P, none, false), Recorded::Ignore);
+
+        // Several presses in one frame: an unusable one does not hide the next.
+        let ctrl_j = Recorded::Bind(Hotkey::parse("Ctrl+J").unwrap());
+        assert_eq!(record_any([(Key::P, none), (Key::J, egui::Modifiers::CTRL)], false), ctrl_j);
+        assert_eq!(record_any([(Key::P, none), (Key::Escape, none)], false), Recorded::Keep);
+        assert_eq!(record_any([(Key::P, none)], false), Recorded::Ignore);
+        assert_eq!(record_any([], false), Recorded::Ignore);
     }
 
     #[test]

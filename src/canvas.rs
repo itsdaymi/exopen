@@ -886,10 +886,12 @@ impl Canvas {
                         self.begin_gesture(&mut f, pos, shift, &painter);
                     }
                     Input::Move(pos, force) if self.is_busy() => {
-                        // Freehand tools use every sample for smooth ink; the rest only need the latest.
+                        // Freehand tools use every sample for smooth ink, and a
+                        // screenshot has to notice a drag that goes out and
+                        // comes back; the rest only need the latest.
                         let every_sample =
                             matches!(self.gesture, Gesture::Draw(Object { shape: Shape::Stroke { .. }, .. }))
-                                || matches!(self.gesture, Gesture::Erase | Gesture::Laser);
+                                || matches!(self.gesture, Gesture::Erase | Gesture::Laser | Gesture::Shot { .. });
                         if every_sample || !matches!(inputs.get(n + 1), Some(Input::Move(..))) {
                             self.pen_force = force;
                             self.update_gesture(&mut f, pos, shift);
@@ -1453,6 +1455,13 @@ mod tests {
         frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![Event::PointerMoved(start)]);
         let events = frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![button(start, false)]);
         assert!(events.is_empty());
+
+        // The same when the whole trip and the release arrive in a single frame.
+        frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![button(start, true)]);
+        let trip = vec![Event::PointerMoved(far), Event::PointerMoved(start), button(start, false)];
+        let events = frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, trip);
+        assert!(events.is_empty());
+        assert!(!canvas.is_busy());
     }
 
     #[test]
