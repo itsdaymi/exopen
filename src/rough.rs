@@ -4,7 +4,7 @@
 //! which is what gives Excalidraw its look. Everything is driven by a seeded
 //! generator so a shape keeps the same wobble every time it is redrawn.
 
-use crate::model::{Bounds, FillStyle, Object, Pt, Shape, StrokeStyle, arrow_head_len, corner_cut};
+use crate::model::{Bounds, FillStyle, Object, Pt, Shape, StrokeStyle, arrow_head, corner_cut};
 
 /// A path instruction in logical coordinates.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -318,13 +318,8 @@ pub fn sketch(obj: &Object) -> Sketch {
         Shape::Arrow { a, b } => {
             pen.line(*a, *b);
             let shaft = std::mem::take(&mut pen.ops);
-            let head = arrow_head_len(Bounds::from_points(*a, *b), style.width);
-            let dir = (b.y - a.y).atan2(b.x - a.x);
-            if head > 1.0 {
-                for side in [-1.0f32, 1.0] {
-                    let ang = dir + std::f32::consts::PI + side * 20f32.to_radians();
-                    pen.line(*b, Pt::new(b.x + head * ang.cos(), b.y + head * ang.sin()));
-                }
+            for end in arrow_head(*a, *b, style.width) {
+                pen.line(*b, end);
             }
             out.head = std::mem::replace(&mut pen.ops, shaft);
         }

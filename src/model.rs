@@ -309,13 +309,15 @@ impl Object {
     pub fn paint_bounds(&self) -> Bounds {
         let g = self.geometry_bounds();
         let w = self.style.width;
+        // Sketchy lines wander by up to a few pixels per unit of roughness, and
+        // long ones also bow sideways in proportion to their length.
+        let wander = self.style.sloppiness.roughness() * (8.0 + 0.003 * g.width().hypot(g.height()));
         let slop = match &self.shape {
             Shape::Stroke { .. } => self.ink_reach() + 2.0,
             Shape::Text { .. } => 2.0,
-            // Sketchy lines wander by up to a few pixels per unit of roughness,
-            // and arrow heads extend sideways from the shaft.
-            Shape::Arrow { .. } => w + 8.0 * self.style.sloppiness.roughness() + arrow_head_len(g, w) + 3.0,
-            _ => w + 8.0 * self.style.sloppiness.roughness() + 3.0,
+            // Arrow heads extend sideways from the shaft.
+            Shape::Arrow { .. } => w + wander + arrow_head_len(g, w) + 3.0,
+            _ => w + wander + 3.0,
         };
         g.expand(slop)
     }
@@ -374,14 +376,18 @@ impl Object {
         if !self.paint_bounds().expand(tol).contains(p) {
             return false;
         }
-        let reach = tol + self.style.width * 0.5;
+        let reach = tol + self.ink_reach();
         match &self.shape {
             Shape::Stroke { points, .. } => match points.len() {
                 0 => false,
                 1 => points[0].pos.dist(p) <= reach,
                 _ => points.windows(2).any(|w| dist_to_segment(p, w[0].pos, w[1].pos) <= reach),
             },
-            Shape::Line { a, b } | Shape::Arrow { a, b } => dist_to_segment(p, *a, *b) <= reach,
+            Shape::Line { a, b } => dist_to_segment(p, *a, *b) <= reach,
+            Shape::Arrow { a, b } => {
+                dist_to_segment(p, *a, *b) <= reach
+                    || arrow_head(*a, *b, self.style.width).iter().any(|end| dist_to_segment(p, *b, *end) <= reach)
+            }
             Shape::Text { .. } => self.geometry_bounds().expand(tol).contains(p),
             Shape::Rect { .. } | Shape::Diamond { .. } | Shape::Ellipse { .. } => {
                 let Some(poly) = self.polygon() else { return false };
@@ -437,6 +443,23 @@ impl Object {
 pub fn arrow_head_len(g: Bounds, width: f32) -> f32 {
     let len = g.width().hypot(g.height());
     (14.0 + width * 3.0).min(len * 0.5)
+}
+
+/// The far ends of the two strokes that form the head of an arrow from `a`
+/// to `b`; both start at `b`. Empty for an arrow too short to have a head.
+pub fn arrow_head(a: Pt, b: Pt, width: f32) -> Vec<Pt> {
+    let len = arrow_head_len(Bounds::from_points(a, b), width);
+    if len <= 1.0 {
+        return Vec::new();
+    }
+    let back = (b.y - a.y).atan2(b.x - a.x) + std::f32::consts::PI;
+    [-1.0f32, 1.0]
+        .iter()
+        .map(|side| {
+            let angle = back + side * 20f32.to_radians();
+            Pt::new(b.x + len * angle.cos(), b.y + len * angle.sin())
+        })
+        .collect()
 }
 
 /// Replace the corners of a closed polygon with quadratic curves of radius `r`,
@@ -525,6 +548,9 @@ pub struct Document {
     objects: Snapshot,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
+    /// The redo history a checkpoint replaced, kept until that checkpoint is
+    /// known to stay, so abandoning a change does not cost the user their redo.
+    shelved_redo: Vec<Snapshot>,
     next_id: Id,
     /// Identifies the edit that owns the latest checkpoint, so a run of the
     /// same edit (dragging a slider) collapses into one undo step.
@@ -563,7 +589,7 @@ impl Document {
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
-        self.redo.clear();
+        self.shelved_redo = std::mem::take(&mut self.redo);
         self.coalesce_key = None;
     }
 
@@ -590,6 +616,7 @@ impl Document {
     pub fn rollback(&mut self) {
         if let Some(prev) = self.undo.pop() {
             self.objects = prev;
+            self.redo = std::mem::take(&mut self.shelved_redo);
         }
         self.coalesce_key = None;
     }
@@ -601,8 +628,11 @@ impl Document {
                 last.len() == self.objects.len() && last.iter().zip(&self.objects).all(|(a, b)| Arc::ptr_eq(a, b));
             if same {
                 self.undo.pop();
+                self.redo = std::mem::take(&mut self.shelved_redo);
             }
         }
+        // Either way the change is settled; what was shelved for it is spent.
+        self.shelved_redo.clear();
     }
 
     /// Append an object as one undoable step.
@@ -685,6 +715,7 @@ impl Document {
 
     pub fn undo(&mut self) -> bool {
         self.coalesce_key = None;
+        self.shelved_redo.clear();
         match self.undo.pop() {
             Some(prev) => {
                 self.redo.push(std::mem::replace(&mut self.objects, prev));
@@ -696,6 +727,7 @@ impl Document {
 
     pub fn redo(&mut self) -> bool {
         self.coalesce_key = None;
+        self.shelved_redo.clear();
         match self.redo.pop() {
             Some(next) => {
                 self.undo.push(std::mem::replace(&mut self.objects, next));
@@ -706,15 +738,24 @@ impl Document {
     }
 
     /// Topmost object touched by a probe at `p`.
+    ///
+    /// Text is always painted above ink, so it is also found first.
     pub fn hit_test(&self, p: Pt, tol: f32) -> Option<Id> {
-        self.objects.iter().rev().find(|o| o.hit(p, tol)).map(|o| o.id)
+        let topmost = |text: bool| self.objects.iter().rev().find(|o| o.is_text() == text && o.hit(p, tol));
+        topmost(true).or_else(|| topmost(false)).map(|o| o.id)
     }
 
     /// Every object touched while a probe sweeps from `from` to `to`.
     pub fn hit_sweep(&self, from: Pt, to: Pt, tol: f32) -> Vec<Id> {
         let steps = (from.dist(to) / tol.max(1.0)).ceil().max(1.0) as usize;
+        let swept = Bounds::from_points(from, to).expand(tol);
         let mut hits = Vec::new();
         for o in &self.objects {
+            // Most objects are nowhere near the sweep; skip them without probing.
+            let b = o.paint_bounds();
+            if b.max.x < swept.min.x || b.min.x > swept.max.x || b.max.y < swept.min.y || b.min.y > swept.max.y {
+                continue;
+            }
             let touched = (0..=steps).any(|i| o.hit(from.lerp(to, i as f32 / steps as f32), tol));
             if touched {
                 hits.push(o.id);
@@ -770,6 +811,58 @@ mod tests {
         d.undo();
         d.add(rect(2, 0.0, 0.0, 10.0, 10.0));
         assert!(!d.can_redo());
+    }
+
+    #[test]
+    fn abandoned_change_keeps_redo_history() {
+        let mut d = Document::default();
+        d.add(rect(1, 0.0, 0.0, 10.0, 10.0));
+        d.undo();
+        // An eraser press that touches nothing.
+        d.checkpoint();
+        d.discard_checkpoint_if_unchanged();
+        assert!(d.can_redo());
+        // A move that is cancelled half way.
+        d.redo();
+        d.undo();
+        d.add(rect(2, 0.0, 0.0, 10.0, 10.0));
+        d.undo();
+        d.checkpoint();
+        d.modify_raw(&[1], |o| o.translate(Pt::new(5.0, 5.0)));
+        d.rollback();
+        assert!(d.can_redo());
+        assert!(d.redo());
+        assert_eq!(d.objects().len(), 1);
+    }
+
+    #[test]
+    fn text_is_hit_before_the_ink_it_is_painted_over() {
+        let mut d = Document::default();
+        let text = Shape::Text {
+            pos: Pt::new(10.0, 10.0),
+            text: "hi".into(),
+            size: 20.0,
+            font: FontFamily::Hand,
+            extent: Pt::new(40.0, 20.0),
+        };
+        d.add(obj(1, text));
+        // A newer, filled shape over the same spot.
+        let mut cover = rect(2, 0.0, 0.0, 100.0, 100.0);
+        cover.style.fill = Some(Color::rgb(1, 2, 3));
+        d.add(cover);
+        assert_eq!(d.hit_test(Pt::new(20.0, 20.0), 2.0), Some(1));
+        assert_eq!(d.hit_test(Pt::new(80.0, 80.0), 2.0), Some(2));
+    }
+
+    #[test]
+    fn arrow_is_hit_by_its_head() {
+        let arrow = obj(1, Shape::Arrow { a: Pt::new(0.0, 0.0), b: Pt::new(200.0, 0.0) });
+        let end = arrow_head(Pt::new(0.0, 0.0), Pt::new(200.0, 0.0), arrow.style.width)[0];
+        // The tip of a head stroke is well off the shaft.
+        assert!(end.y.abs() > 8.0);
+        assert!(arrow.hit(end, 2.0));
+        assert!(!arrow.hit(Pt::new(100.0, end.y), 2.0));
+        assert!(arrow_head(Pt::new(0.0, 0.0), Pt::new(1.0, 0.0), 4.0).is_empty());
     }
 
     #[test]

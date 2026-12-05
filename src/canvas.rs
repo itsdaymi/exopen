@@ -88,6 +88,9 @@ enum Gesture {
     Resize {
         anchor: Pt,
         grab: Pt,
+        /// Where the press landed relative to `grab`, so the corner does not
+        /// jump to the pointer when the drag starts.
+        offset: Pt,
         originals: Vec<Arc<Object>>,
     },
     Shot {
@@ -142,12 +145,67 @@ pub struct Canvas {
     /// Mouse wheel movement, in notches, not yet turned into size steps.
     wheel: f32,
     fading: Vec<Fading>,
-    laser: Vec<(Pt, Instant)>,
+    laser: Vec<LaserPoint>,
     laser_bounds: Option<Bounds>,
     /// Latest stylus pressure, while a pen is touching.
     pen_force: Option<f32>,
     last_pointer: Option<Pt>,
     seed: u32,
+}
+
+/// One sample of a laser trail.
+struct LaserPoint {
+    pos: Pt,
+    born: Instant,
+    /// Starts a new trail instead of continuing the previous one.
+    first: bool,
+}
+
+/// Pointer input on the canvas, in the order it happened. Stylus pressure is
+/// attached to each sample, because several can arrive in one frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Input {
+    Press(Pt, Option<f32>),
+    Move(Pt, Option<f32>),
+    Release,
+}
+
+/// How far (logical px) a press may travel and still count as a click.
+const CLICK_SLOP: f32 = 6.0;
+
+/// What a finished screenshot drag asks for: `Some(None)` is the whole display,
+/// `Some(Some(area))` a region, and `None` nothing (a sliver too thin to mean anything).
+fn shot_request(start: Pt, end: Pt) -> Option<Option<Bounds>> {
+    let area = Bounds::from_points(start, end);
+    if start.dist(end) < CLICK_SLOP {
+        Some(None)
+    } else if area.width() >= CLICK_SLOP && area.height() >= CLICK_SLOP {
+        Some(Some(area))
+    } else {
+        None
+    }
+}
+
+/// Scale factors for a resize: the grabbed corner follows `pointer` while
+/// `anchor`, the opposite corner, stays put. Never collapses to nothing.
+fn resize_factors(anchor: Pt, grab: Pt, pointer: Pt, uniform: bool) -> (f32, f32) {
+    let span = grab - anchor;
+    let ratio = |d: f32, full: f32| if full.abs() < 1.0 { 1.0 } else { d / full };
+    let mut sx = ratio(pointer.x - anchor.x, span.x);
+    let mut sy = ratio(pointer.y - anchor.y, span.y);
+    if uniform {
+        let s = sx.abs().max(sy.abs());
+        sx = s * sx.signum();
+        sy = s * sy.signum();
+    }
+    let keep = |s: f32| if s.abs() < 0.02 { 0.02 * if s < 0.0 { -1.0 } else { 1.0 } } else { s };
+    (keep(sx), keep(sy))
+}
+
+/// The resize cursor for a corner handle: it points along the diagonal
+/// between the grabbed corner and the one opposite.
+fn resize_cursor(anchor: Pt, grab: Pt) -> CursorIcon {
+    if (grab.x - anchor.x) * (grab.y - anchor.y) >= 0.0 { CursorIcon::ResizeNwSe } else { CursorIcon::ResizeNeSw }
 }
 
 fn pt(p: Pos2) -> Pt {
@@ -317,8 +375,22 @@ impl Canvas {
         if self.selection.is_empty() {
             return;
         }
+        let before = self.ink_bounds_of(doc, &self.selection);
         doc.modify_coalesced(key, &self.selection, f);
-        self.ink_stale = true;
+        // Only the part of the ink the selection covers, before and after, changed.
+        let after = self.ink_bounds_of(doc, &self.selection);
+        if let Some(region) = before.into_iter().chain(after).reduce(|a, b| a.union(&b)) {
+            self.repaint_ink(doc, &region);
+        }
+    }
+
+    /// The area the given objects' ink covers; text is not part of the ink layer.
+    fn ink_bounds_of(&self, doc: &Document, ids: &[Id]) -> Option<Bounds> {
+        doc.objects()
+            .iter()
+            .filter(|o| ids.contains(&o.id) && !o.is_text())
+            .map(|o| o.paint_bounds())
+            .reduce(|a, b| a.union(&b))
     }
 
     pub fn delete_selection(&mut self, doc: &mut Document) {
@@ -342,8 +414,11 @@ impl Canvas {
         let mut seeds = seeds.into_iter();
         let copies = doc.duplicate(&self.selection, Pt::new(16.0, 16.0), || seeds.next().unwrap_or(1));
         if !copies.is_empty() {
+            // The copies are the newest objects: paint them over what is there.
+            if let Some(region) = self.ink_bounds_of(doc, &copies) {
+                self.repaint_ink(doc, &region);
+            }
             self.selection = copies;
-            self.ink_stale = true;
         }
     }
 
@@ -360,13 +435,16 @@ impl Canvas {
         if self.ink_stale {
             return;
         }
-        if let Some(ink) = &mut self.ink {
-            let lifted = &self.lifted;
-            ink.redraw(
-                region,
-                doc.objects().iter().filter(|o| !o.is_text() && !lifted.contains(&o.id)).map(|o| (o.as_ref(), 1.0)),
-            );
-        }
+        let Some(ink) = &mut self.ink else {
+            // No layer yet: it is built from the whole document on the next frame.
+            self.ink_stale = true;
+            return;
+        };
+        let lifted = &self.lifted;
+        ink.redraw(
+            region,
+            doc.objects().iter().filter(|o| !o.is_text() && !lifted.contains(&o.id)).map(|o| (o.as_ref(), 1.0)),
+        );
     }
 
     fn lift_selection(&mut self, doc: &Document) {
@@ -438,7 +516,7 @@ impl Canvas {
                 self.erase_sweep(f.doc, pos, pos, s.eraser_size * 0.5);
             }
             Tool::Laser => {
-                self.laser.push((pos, Instant::now()));
+                self.laser.push(LaserPoint { pos, born: Instant::now(), first: true });
                 self.gesture = Gesture::Laser;
             }
             Tool::Text => {
@@ -462,7 +540,7 @@ impl Canvas {
     fn begin_select(&mut self, doc: &mut Document, pos: Pt, shift: bool) {
         if let Some((anchor, grab)) = self.handle_at(doc, pos) {
             let originals = doc.objects().iter().filter(|o| self.selection.contains(&o.id)).cloned().collect();
-            self.gesture = Gesture::Resize { anchor, grab, originals };
+            self.gesture = Gesture::Resize { anchor, grab, offset: pos - grab, originals };
             return;
         }
         let in_selection_box = doc.bounds_of(&self.selection).is_some_and(|b| b.expand(SELECTION_PAD).contains(pos));
@@ -514,11 +592,21 @@ impl Canvas {
             Gesture::Draw(obj) => {
                 let before = obj.paint_bounds();
                 let dirty = match &mut obj.shape {
-                    Shape::Stroke { points, .. } => {
+                    Shape::Stroke { points, highlighter, real_pressure } => {
                         let last = points.last().map_or(pos, |p| p.pos);
                         let next = freehand::streamline(last, pos);
                         if next.dist(last) < 0.4 {
                             return;
+                        }
+                        if let Some(force) = self.pen_force
+                            && !*real_pressure
+                            && !*highlighter
+                            && f.settings.pen_pressure
+                        {
+                            // Some pens only report pressure once they are moving:
+                            // switch over and let the start of the stroke share it.
+                            *real_pressure = true;
+                            points.iter_mut().for_each(|p| p.pressure = force);
                         }
                         points.push(StrokePoint { pos: next, pressure: self.pen_force.unwrap_or(0.5) });
                         // Only the tail changes: the last few samples are re-smoothed.
@@ -540,7 +628,7 @@ impl Canvas {
             }
             Gesture::Erase => self.erase_sweep(f.doc, prev, pos, f.settings.eraser_size * 0.5),
             Gesture::Marquee { cur, .. } | Gesture::Shot { cur, .. } => *cur = pos,
-            Gesture::Laser => self.laser.push((pos, Instant::now())),
+            Gesture::Laser => self.laser.push(LaserPoint { pos, born: Instant::now(), first: false }),
             Gesture::Move { last } => {
                 let delta = pos - *last;
                 if delta.x == 0.0 && delta.y == 0.0 {
@@ -555,19 +643,9 @@ impl Canvas {
                 f.doc.modify_raw(&self.lifted, |o| o.translate(delta));
                 self.mark_moved(f.doc, before);
             }
-            Gesture::Resize { anchor, grab, originals } => {
-                let (anchor, grab) = (*anchor, *grab);
-                let span = grab - anchor;
-                let ratio = |d: f32, full: f32| if full.abs() < 1.0 { 1.0 } else { d / full };
-                let mut sx = ratio(pos.x - anchor.x, span.x);
-                let mut sy = ratio(pos.y - anchor.y, span.y);
-                if shift {
-                    let s = sx.abs().max(sy.abs());
-                    sx = s * sx.signum();
-                    sy = s * sy.signum();
-                }
-                let keep = |s: f32| if s.abs() < 0.02 { 0.02 * if s < 0.0 { -1.0 } else { 1.0 } } else { s };
-                let (sx, sy) = (keep(sx), keep(sy));
+            Gesture::Resize { anchor, grab, offset, originals } => {
+                let anchor = *anchor;
+                let (sx, sy) = resize_factors(anchor, *grab, pos - *offset, shift);
                 let originals = originals.clone();
                 if self.lifted.is_empty() {
                     f.doc.checkpoint();
@@ -643,10 +721,9 @@ impl Canvas {
                 }
             }
             Gesture::Shot { start, cur } => {
-                let area = Bounds::from_points(start, cur);
-                // A plain click captures the whole display.
-                let region = (area.width() >= 6.0 && area.height() >= 6.0).then_some(area);
-                events.push(CanvasEvent::Shot(region));
+                if let Some(region) = shot_request(start, cur) {
+                    events.push(CanvasEvent::Shot(region));
+                }
             }
         }
     }
@@ -727,32 +804,44 @@ impl Canvas {
         let sense = if drawing_enabled { Sense::drag() } else { Sense::hover() };
         let resp = ui.interact(screen, egui::Id::new("exopen-canvas"), sense);
 
-        // Gather this frame's pointer input in one pass.
-        let (moves, press, shift, double_click, scroll) = ctx.input(|i| {
-            let mut moves = Vec::new();
+        // Gather this frame's pointer input in one pass, keeping its order:
+        // a quick tap can press and release within a single frame, and a pen
+        // reports a new pressure with every sample.
+        let (inputs, pen_lifted, shift, double_click, primary_down, scroll) = ctx.input(|i| {
+            let mut inputs = Vec::new();
+            let mut force = self.pen_force;
+            let mut lifted = false;
             for e in &i.events {
                 match e {
-                    Event::PointerMoved(p) => moves.push(pt(*p)),
+                    Event::PointerMoved(p) => inputs.push(Input::Move(pt(*p), force)),
+                    Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                        inputs.push(if *pressed { Input::Press(pt(*pos), force) } else { Input::Release });
+                    }
                     // One step per wheel notch. (egui's smoothed scrolling
                     // would spread a single notch over many frames.)
                     Event::MouseWheel { unit, delta, .. } => match unit {
                         egui::MouseWheelUnit::Point => self.wheel += delta.y / 40.0,
                         _ => self.wheel += delta.y.signum(),
                     },
-                    Event::Touch { force, phase, .. } => {
-                        self.pen_force = match phase {
-                            egui::TouchPhase::Start | egui::TouchPhase::Move => *force,
-                            _ => None,
-                        };
-                    }
+                    Event::Touch { force: reported, phase, .. } => match phase {
+                        egui::TouchPhase::Start | egui::TouchPhase::Move => {
+                            force = *reported;
+                            lifted = false;
+                        }
+                        // The pen left the surface. Its last pressure still
+                        // belongs to the end of the stroke, so forget it only
+                        // after this frame's input has been handled.
+                        _ => lifted = true,
+                    },
                     _ => {}
                 }
             }
             (
-                moves,
-                i.pointer.press_origin().map(pt),
+                inputs,
+                lifted,
                 i.modifiers.shift,
                 i.pointer.button_double_clicked(PointerButton::Primary),
+                i.pointer.primary_down(),
                 self.wheel.trunc(),
             )
         });
@@ -762,29 +851,40 @@ impl Canvas {
         }
 
         if drawing_enabled {
-            if resp.drag_started_by(PointerButton::Primary)
-                && let Some(pos) = press
-            {
-                self.pressed = true;
-                if f.tool != Tool::Text {
-                    self.commit_text(f.doc, f.settings, &painter);
-                }
-                self.begin_gesture(&mut f, pos, shift, &painter);
-            }
-            if self.is_busy() {
-                // Freehand tools use every sample for smooth ink; the rest only need the latest.
-                let every_sample = matches!(self.gesture, Gesture::Draw(Object { shape: Shape::Stroke { .. }, .. }))
-                    || matches!(self.gesture, Gesture::Erase | Gesture::Laser);
-                if every_sample {
-                    for &m in &moves {
-                        self.update_gesture(&mut f, m, shift);
+            // egui decides whether a press landed on the canvas or on the UI
+            // above it. It does not report a press that is released within the
+            // same frame as a drag, so a quick tap is recognised here.
+            let press = inputs.iter().position(|i| matches!(i, Input::Press(..)));
+            let tapped = press.is_some_and(|at| inputs[at..].contains(&Input::Release)) && resp.hovered();
+            let mut may_begin = resp.drag_started() || tapped;
+            for (n, input) in inputs.iter().enumerate() {
+                match *input {
+                    Input::Press(pos, force) if may_begin && !self.is_busy() => {
+                        may_begin = false;
+                        self.pressed = true;
+                        self.pen_force = force;
+                        if f.tool != Tool::Text {
+                            self.commit_text(f.doc, f.settings, &painter);
+                        }
+                        self.begin_gesture(&mut f, pos, shift, &painter);
                     }
-                } else if let Some(&m) = moves.last() {
-                    self.update_gesture(&mut f, m, shift);
+                    Input::Move(pos, force) if self.is_busy() => {
+                        // Freehand tools use every sample for smooth ink; the rest only need the latest.
+                        let every_sample =
+                            matches!(self.gesture, Gesture::Draw(Object { shape: Shape::Stroke { .. }, .. }))
+                                || matches!(self.gesture, Gesture::Erase | Gesture::Laser);
+                        if every_sample || !matches!(inputs.get(n + 1), Some(Input::Move(..))) {
+                            self.pen_force = force;
+                            self.update_gesture(&mut f, pos, shift);
+                        }
+                    }
+                    Input::Release if self.is_busy() => self.finish_gesture(f.doc, f.settings, &mut events),
+                    _ => {}
                 }
-                if resp.drag_stopped_by(PointerButton::Primary) || !ctx.input(|i| i.pointer.primary_down()) {
-                    self.finish_gesture(f.doc, f.settings, &mut events);
-                }
+            }
+            if self.is_busy() && !primary_down {
+                // The release went somewhere else (another window, a lost event).
+                self.finish_gesture(f.doc, f.settings, &mut events);
             }
             // A double click is reported when its second click is released, after
             // the gesture that click started has already ended above.
@@ -802,6 +902,9 @@ impl Canvas {
                     events.push(CanvasEvent::AdjustSize(scroll.signum()));
                 }
             }
+        }
+        if pen_lifted {
+            self.pen_force = None;
         }
 
         self.show_editor(&ctx, &mut f, screen, &painter);
@@ -875,8 +978,8 @@ impl Canvas {
             }
         });
         if !self.laser.is_empty() || self.laser_bounds.is_some() {
-            self.laser.retain(|(_, born)| now.duration_since(*born).as_secs_f32() < LASER_LIFE);
-            let bounds = Bounds::of(self.laser.iter().map(|(p, _)| *p)).map(|b| b.expand(16.0));
+            self.laser.retain(|p| now.duration_since(p.born).as_secs_f32() < LASER_LIFE);
+            let bounds = Bounds::of(self.laser.iter().map(|p| p.pos)).map(|b| b.expand(16.0));
             if let Some(b) = self.laser_bounds.take() {
                 dirty = union(dirty, b);
             }
@@ -1060,8 +1163,12 @@ impl Canvas {
             Tool::Text => ctx.set_cursor_icon(CursorIcon::Text),
             Tool::Select => {
                 let p = pt(pos);
-                let icon = if self.handle_at(f.doc, p).is_some() {
-                    CursorIcon::ResizeNwSe
+                let resizing = match &self.gesture {
+                    Gesture::Resize { anchor, grab, .. } => Some((*anchor, *grab)),
+                    _ => self.handle_at(f.doc, p),
+                };
+                let icon = if let Some((anchor, grab)) = resizing {
+                    resize_cursor(anchor, grab)
                 } else if f.doc.hit_test(p, PICK_TOLERANCE).is_some() {
                     CursorIcon::Move
                 } else {
@@ -1101,35 +1208,49 @@ fn paint_shot_selection(painter: &egui::Painter, ctx: &egui::Context, screen: Re
     painter.text(at, Align2::LEFT_CENTER, label, FontId::new(12.0, theme::semibold()), Color32::WHITE);
 }
 
-/// Paint the laser trail: a bright core with a soft glow, tapering with age.
+/// Paint the laser trails: a bright core with a soft glow, tapering with age.
+/// Each press of the laser is a trail of its own; they are never joined up.
 fn draw_laser(
     pm: &mut tiny_skia::PixmapMut,
     ts: tiny_skia::Transform,
     clip: &Bounds,
-    trail: &[(Pt, Instant)],
+    points: &[LaserPoint],
     now: Instant,
 ) {
-    if trail.is_empty() {
-        return;
-    }
-    let spine_with = |radius: f32| -> freehand::Spine {
-        trail
-            .iter()
-            .map(|(p, born)| {
-                let life = 1.0 - now.duration_since(*born).as_secs_f32() / LASER_LIFE;
-                (*p, radius * life.clamp(0.0, 1.0).powf(0.6))
-            })
-            .collect()
-    };
-    for (radius, alpha) in [(9.0, 0.22), (3.5, 1.0)] {
-        if let Some(path) = render::ink_path(&spine_with(radius), Some(clip)) {
-            let mut paint = tiny_skia::Paint::default();
-            let c = LASER_COLOR.with_alpha(alpha);
-            paint.set_color_rgba8(c.0, c.1, c.2, c.3);
-            paint.anti_alias = true;
-            pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, ts, None);
+    for trail in laser_trails(points) {
+        let spine_with = |radius: f32| -> freehand::Spine {
+            trail
+                .iter()
+                .map(|p| {
+                    let life = 1.0 - now.duration_since(p.born).as_secs_f32() / LASER_LIFE;
+                    (p.pos, radius * life.clamp(0.0, 1.0).powf(0.6))
+                })
+                .collect()
+        };
+        for (radius, alpha) in [(9.0, 0.22), (3.5, 1.0)] {
+            if let Some(path) = render::ink_path(&spine_with(radius), Some(clip)) {
+                let mut paint = tiny_skia::Paint::default();
+                let c = LASER_COLOR.with_alpha(alpha);
+                paint.set_color_rgba8(c.0, c.1, c.2, c.3);
+                paint.anti_alias = true;
+                pm.fill_path(&path, &paint, tiny_skia::FillRule::Winding, ts, None);
+            }
         }
     }
+}
+
+/// Split laser samples into the separate trails they belong to.
+fn laser_trails(points: &[LaserPoint]) -> impl Iterator<Item = &[LaserPoint]> {
+    let mut rest = points;
+    std::iter::from_fn(move || {
+        if rest.is_empty() {
+            return None;
+        }
+        let end = rest.iter().skip(1).position(|p| p.first).map_or(rest.len(), |i| i + 1);
+        let (trail, tail) = rest.split_at(end);
+        rest = tail;
+        Some(trail)
+    })
 }
 
 /// Push a layer's changed pixels to its GPU texture.
@@ -1150,5 +1271,159 @@ fn upload(ctx: &egui::Context, layer: &mut Option<Layer>, tex: &mut Option<Textu
                 tex.set_partial([r.x0 as usize, r.y0 as usize], image, options);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::{Modifiers, TouchDeviceId, TouchId, TouchPhase};
+
+    /// Run one frame of the canvas without a window.
+    fn frame(
+        ctx: &egui::Context,
+        canvas: &mut Canvas,
+        doc: &mut Document,
+        tool: Tool,
+        events: Vec<Event>,
+    ) -> Vec<CanvasEvent> {
+        let settings = Settings::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        let _ = ctx.run_ui(raw, |ui| {
+            out = canvas.show(ui, Frame { doc: &mut *doc, tool, settings: &settings, interactive: true });
+        });
+        out
+    }
+
+    fn button(at: Pos2, pressed: bool) -> Event {
+        Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
+    }
+
+    fn touch(phase: TouchPhase, at: Pos2, force: Option<f32>) -> Event {
+        Event::Touch { device_id: TouchDeviceId(1), id: TouchId(1), phase, pos: at, force }
+    }
+
+    /// A canvas that has already seen the pointer arrive at `at`.
+    fn canvas_with_pointer_at(at: Pos2, tool: Tool) -> (egui::Context, Canvas, Document) {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let (mut canvas, mut doc) = (Canvas::new(), Document::default());
+        frame(&ctx, &mut canvas, &mut doc, tool, Vec::new());
+        frame(&ctx, &mut canvas, &mut doc, tool, vec![Event::PointerMoved(at)]);
+        (ctx, canvas, doc)
+    }
+
+    #[test]
+    fn a_tap_within_one_frame_still_counts() {
+        let at = pos2(300.0, 200.0);
+        // Screenshot tool: a click asks for the whole display.
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(at, Tool::Screenshot);
+        let events = frame(&ctx, &mut canvas, &mut doc, Tool::Screenshot, vec![button(at, true), button(at, false)]);
+        assert!(matches!(events[..], [CanvasEvent::Shot(None)]));
+        assert!(!canvas.is_busy());
+
+        // Pen: a tap leaves a dot.
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(at, Tool::Pen);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![button(at, true), button(at, false)]);
+        assert_eq!(doc.objects().len(), 1);
+        assert!(!canvas.is_busy());
+    }
+
+    #[test]
+    fn pen_pressure_follows_each_sample_in_order() {
+        let (a, b, c) = (pos2(100.0, 100.0), pos2(160.0, 100.0), pos2(220.0, 100.0));
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(a, Tool::Pen);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![touch(TouchPhase::Start, a, Some(0.2)), button(a, true)]);
+        // Two samples in one frame, each with its own pressure.
+        let moves = vec![
+            touch(TouchPhase::Move, b, Some(0.3)),
+            Event::PointerMoved(b),
+            touch(TouchPhase::Move, c, Some(0.8)),
+            Event::PointerMoved(c),
+        ];
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, moves);
+        // The pen lifts and the button is released in the same frame.
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![touch(TouchPhase::End, c, None), button(c, false)]);
+
+        let [stroke] = doc.objects() else { panic!("expected one stroke") };
+        let Shape::Stroke { points, real_pressure, .. } = &stroke.shape else { panic!("expected a stroke") };
+        assert!(*real_pressure);
+        let pressures: Vec<f32> = points.iter().map(|p| p.pressure).collect();
+        // The last point is where the pen stopped; it keeps the pressure the pen had there.
+        assert_eq!(pressures, [0.2, 0.3, 0.8, 0.8]);
+        assert_eq!(points.last().unwrap().pos, pt(c));
+        assert_eq!(canvas.pen_force, None, "the pressure is forgotten once the pen is up");
+    }
+
+    #[test]
+    fn pressure_that_starts_mid_stroke_is_picked_up() {
+        let (a, b) = (pos2(100.0, 100.0), pos2(160.0, 100.0));
+        let (ctx, mut canvas, mut doc) = canvas_with_pointer_at(a, Tool::Pen);
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![touch(TouchPhase::Start, a, None), button(a, true)]);
+        frame(
+            &ctx,
+            &mut canvas,
+            &mut doc,
+            Tool::Pen,
+            vec![touch(TouchPhase::Move, b, Some(0.7)), Event::PointerMoved(b)],
+        );
+        frame(&ctx, &mut canvas, &mut doc, Tool::Pen, vec![touch(TouchPhase::End, b, None), button(b, false)]);
+        let [stroke] = doc.objects() else { panic!("expected one stroke") };
+        let Shape::Stroke { points, real_pressure, .. } = &stroke.shape else { panic!("expected a stroke") };
+        assert!(*real_pressure);
+        assert!(points.iter().all(|p| p.pressure == 0.7));
+    }
+
+    #[test]
+    fn screenshot_drag_is_a_click_a_region_or_nothing() {
+        let start = Pt::new(100.0, 100.0);
+        assert_eq!(shot_request(start, Pt::new(102.0, 101.0)), Some(None));
+        let region = shot_request(start, Pt::new(300.0, 250.0)).unwrap().unwrap();
+        assert_eq!((region.width(), region.height()), (200.0, 150.0));
+        // A long, thin drag is neither a click nor a usable region.
+        assert_eq!(shot_request(start, Pt::new(400.0, 102.0)), None);
+        assert_eq!(shot_request(start, Pt::new(101.0, 400.0)), None);
+    }
+
+    #[test]
+    fn resizing_keeps_the_corner_under_the_pointer_offset() {
+        let (anchor, grab) = (Pt::new(0.0, 0.0), Pt::new(100.0, 50.0));
+        // The press landed on the handle, a few pixels outside the corner.
+        let offset = Pt::new(6.0, 6.0);
+        let press = grab + offset;
+        assert_eq!(resize_factors(anchor, grab, press - offset, false), (1.0, 1.0), "no jump on press");
+        assert_eq!(resize_factors(anchor, grab, Pt::new(206.0, 31.0) - offset, false), (2.0, 0.5));
+        // Shift keeps the proportions.
+        assert_eq!(resize_factors(anchor, grab, Pt::new(200.0, 25.0), true), (2.0, 2.0));
+        // Dragging through the anchor flips the shape instead of collapsing it.
+        let (sx, sy) = resize_factors(anchor, grab, Pt::new(0.0, -50.0), false);
+        assert_eq!((sx, sy), (0.02, -1.0));
+    }
+
+    #[test]
+    fn each_corner_gets_the_cursor_of_its_diagonal() {
+        let (nw, ne, se, sw) = (Pt::new(0.0, 0.0), Pt::new(9.0, 0.0), Pt::new(9.0, 9.0), Pt::new(0.0, 9.0));
+        assert_eq!(resize_cursor(nw, se), CursorIcon::ResizeNwSe);
+        assert_eq!(resize_cursor(se, nw), CursorIcon::ResizeNwSe);
+        assert_eq!(resize_cursor(sw, ne), CursorIcon::ResizeNeSw);
+        assert_eq!(resize_cursor(ne, sw), CursorIcon::ResizeNeSw);
+    }
+
+    #[test]
+    fn laser_trails_are_split_at_each_press() {
+        let now = Instant::now();
+        let point = |x: f32, first: bool| LaserPoint { pos: Pt::new(x, 0.0), born: now, first };
+        let points = [point(0.0, true), point(1.0, false), point(50.0, true), point(51.0, false), point(52.0, false)];
+        let lengths: Vec<usize> = laser_trails(&points).map(<[LaserPoint]>::len).collect();
+        assert_eq!(lengths, [2, 3]);
+        assert_eq!(laser_trails(&[]).count(), 0);
+        // A trail that lost its first sample to old age is still one trail.
+        assert_eq!(laser_trails(&points[1..]).map(<[LaserPoint]>::len).collect::<Vec<_>>(), [1, 3]);
     }
 }

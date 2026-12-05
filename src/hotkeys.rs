@@ -143,9 +143,10 @@ pub struct Hotkey {
 impl Hotkey {
     /// Build a binding from a key press, if the key can be a global hotkey.
     /// A bare key without modifiers is rejected: it would swallow typing everywhere.
-    pub fn from_press(key: Key, mods: egui::Modifiers) -> Option<Self> {
+    /// `win` says whether a Windows key is held; egui does not report that one.
+    pub fn from_press(key: Key, mods: egui::Modifiers, win: bool) -> Option<Self> {
         key_code(key)?;
-        let hk = Hotkey { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, win: mods.mac_cmd, key };
+        let hk = Hotkey { ctrl: mods.ctrl, alt: mods.alt, shift: mods.shift, win, key };
         let function_key = matches!(key_code(key), Some(c) if c >= Code::F1 && c <= Code::F24);
         (hk.ctrl || hk.alt || hk.win || function_key).then_some(hk)
     }
@@ -301,9 +302,13 @@ pub fn normalise(bindings: &mut Bindings) {
 }
 
 /// The action bound to a bare key press while the overlay has keyboard focus:
-/// the binding's key without its modifiers.
+/// the binding's key without its modifiers. Quitting always takes the full
+/// combination; a stray letter must not close the app.
 pub fn local_action(bindings: &Bindings, key: Key) -> Option<Action> {
-    Action::ALL.into_iter().find(|a| matches!(bindings.get(a), Some(Some(hk)) if hk.key == key))
+    Action::ALL
+        .into_iter()
+        .filter(|a| *a != Action::Quit)
+        .find(|a| matches!(bindings.get(a), Some(Some(hk)) if hk.key == key))
 }
 
 /// Owns the OS registrations and turns hotkey presses into actions.
@@ -399,11 +404,14 @@ mod tests {
 
     #[test]
     fn bare_letters_cannot_become_global_hotkeys() {
-        assert!(Hotkey::from_press(Key::P, egui::Modifiers::NONE).is_none());
-        assert!(Hotkey::from_press(Key::P, egui::Modifiers::SHIFT).is_none());
-        assert!(Hotkey::from_press(Key::P, egui::Modifiers::ALT).is_some());
-        assert!(Hotkey::from_press(Key::F8, egui::Modifiers::NONE).is_some());
-        assert!(Hotkey::from_press(Key::Escape, egui::Modifiers::CTRL).is_none());
+        assert!(Hotkey::from_press(Key::P, egui::Modifiers::NONE, false).is_none());
+        assert!(Hotkey::from_press(Key::P, egui::Modifiers::SHIFT, false).is_none());
+        assert!(Hotkey::from_press(Key::P, egui::Modifiers::ALT, false).is_some());
+        assert!(Hotkey::from_press(Key::F8, egui::Modifiers::NONE, false).is_some());
+        assert!(Hotkey::from_press(Key::Escape, egui::Modifiers::CTRL, false).is_none());
+        // The Windows key counts as a modifier, although egui never reports it.
+        let win = Hotkey::from_press(Key::P, egui::Modifiers::SHIFT, true).unwrap();
+        assert_eq!(win.to_string(), "Shift+Win+P");
     }
 
     #[test]
@@ -441,5 +449,7 @@ mod tests {
         b.insert(Action::Pen, Hotkey::parse("Ctrl+Alt+J"));
         assert_eq!(local_action(&b, Key::J), Some(Action::Pen));
         assert_eq!(local_action(&b, Key::P), None);
+        assert_eq!(b[&Action::Quit].unwrap().key, Key::Q);
+        assert_eq!(local_action(&b, Key::Q), None, "a bare key never quits");
     }
 }

@@ -2,7 +2,8 @@
 //! screen capture and a single-instance guard.
 
 use std::ffi::c_void;
-use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, POINT, SYSTEMTIME};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmSetWindowAttribute,
 };
@@ -10,11 +11,13 @@ use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleBitmap, CreateCompatibleDC,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SRCCOPY, SelectObject,
 };
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentProcessId};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_LWIN, VK_RWIN};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowThreadProcessId, HWND_TOPMOST, IsWindow, SM_CXSMICON,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetLayeredWindowAttributes, SetWindowPos,
+    GetCursorPos, GetForegroundWindow, GetShellWindow, GetSystemMetrics, GetWindowThreadProcessId, HWND_TOPMOST,
+    IsIconic, IsWindow, IsWindowVisible, SM_CXSMICON, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetWindowPos,
 };
 
 /// Cursor position in physical virtual-desktop pixels.
@@ -25,11 +28,32 @@ pub fn cursor_pos() -> Option<(i32, i32)> {
     (ok != 0).then_some((p.x, p.y))
 }
 
+fn key_down(key: u16) -> bool {
+    // SAFETY: GetAsyncKeyState has no preconditions.
+    let state = unsafe { GetAsyncKeyState(key as i32) };
+    (state as u16 & 0x8000) != 0
+}
+
 /// Whether the primary mouse button is currently held, system-wide.
 pub fn left_button_down() -> bool {
-    // SAFETY: GetAsyncKeyState has no preconditions.
-    let state = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) };
-    (state as u16 & 0x8000) != 0
+    key_down(VK_LBUTTON)
+}
+
+/// Whether a Windows key is currently held. Windows keeps that key to itself,
+/// so the UI toolkit never reports it as a modifier.
+pub fn win_key_down() -> bool {
+    key_down(VK_LWIN) || key_down(VK_RWIN)
+}
+
+/// The local wall-clock time: (year, month, day, hour, minute, second).
+pub fn local_time() -> (u16, u16, u16, u16, u16, u16) {
+    // SAFETY: all-zero is a valid SYSTEMTIME, and GetLocalTime fills in the one it is given.
+    let t = unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    (t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond)
 }
 
 /// Capture a rectangle of the desktop (physical virtual-desktop pixels) as
@@ -149,36 +173,74 @@ pub fn small_icon_size() -> u32 {
     if size > 0 { size as u32 } else { 16 }
 }
 
+/// The window of another app that most recently had the keyboard focus.
+static OTHER_FOREGROUND: AtomicIsize = AtomicIsize::new(0);
+
+/// The foreground window and whether it belongs to this process.
+fn foreground() -> (isize, bool) {
+    // SAFETY: both calls accept any window handle, including null.
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut process = 0;
+        GetWindowThreadProcessId(window, &mut process);
+        (window as isize, process == GetCurrentProcessId())
+    }
+}
+
+/// Remember which app has the keyboard focus, so it can get it back later.
+/// Call this before the overlay takes the focus for itself.
+pub fn note_foreground() {
+    let (window, ours) = foreground();
+    if !ours && window != 0 {
+        OTHER_FOREGROUND.store(window, Ordering::Relaxed);
+    }
+}
+
+/// Hand the keyboard focus back to the app that had it before the overlay, if
+/// the overlay holds it. Without this the app under a click-through overlay
+/// would stop receiving key presses after a drawing tool was used.
+pub fn give_focus_back(overlay: isize) {
+    if foreground().0 != overlay {
+        return;
+    }
+    let previous = OTHER_FOREGROUND.load(Ordering::Relaxed);
+    // SAFETY: the calls below accept stale or null window handles and report failure.
+    unsafe {
+        let usable = previous != 0
+            && IsWindow(previous as _) != 0
+            && IsWindowVisible(previous as _) != 0
+            && IsIconic(previous as _) == 0;
+        // The desktop is always there to take the focus when the app has gone.
+        let target = if usable { previous as _ } else { GetShellWindow() };
+        if !target.is_null() {
+            SetForegroundWindow(target);
+        }
+    }
+}
+
 /// Keep the overlay above every other window, including other always-on-top
 /// ones, until it is destroyed.
 ///
 /// Always-on-top windows are stacked among themselves in the order they were
 /// last raised. A borderless game, a replay client or a video player that
-/// raises itself would end up covering an overlay that never takes focus, so
-/// the overlay goes back to the top whenever another app comes to the front,
-/// and every couple of seconds for apps that raise themselves later.
+/// raises itself would end up covering the overlay, whether or not a drawing
+/// tool is active, so the overlay goes back to the top a few times a second.
+/// Doing so is cheap: nothing is moved, resized, activated or repainted.
 pub fn keep_on_top(hwnd: isize) {
     const TICK: std::time::Duration = std::time::Duration::from_millis(250);
-    const TICKS_BETWEEN_CHECKS: u32 = 8;
     let watcher = move || {
-        let own_process = unsafe { GetCurrentProcessId() };
-        let mut last_foreground = 0isize;
-        let mut ticks = 0u32;
+        // SAFETY: IsWindow accepts any handle value.
         while unsafe { IsWindow(hwnd as _) } != 0 {
             std::thread::sleep(TICK);
-            ticks = ticks.wrapping_add(1);
-            let foreground = unsafe { GetForegroundWindow() };
-            let changed = foreground as isize != last_foreground;
-            last_foreground = foreground as isize;
-            let mut process = 0;
-            unsafe { GetWindowThreadProcessId(foreground, &mut process) };
-            if process == own_process {
-                // The overlay itself or its tray menu is in front; a menu must stay above the overlay.
+            let (window, ours) = foreground();
+            if ours && window != hwnd {
+                // Our tray menu is open; it has to stay above the overlay.
                 continue;
             }
-            if changed || ticks.is_multiple_of(TICKS_BETWEEN_CHECKS) {
-                raise_to_top(hwnd);
+            if !ours && window != 0 {
+                OTHER_FOREGROUND.store(window, Ordering::Relaxed);
             }
+            raise_to_top(hwnd);
         }
     };
     // Without the thread the overlay is still always-on-top, just not self-healing.
@@ -187,6 +249,7 @@ pub fn keep_on_top(hwnd: isize) {
 
 /// Put the window at the top of the always-on-top stack without activating it.
 fn raise_to_top(hwnd: isize) {
+    // SAFETY: SetWindowPos accepts a stale handle and reports failure.
     unsafe {
         SetWindowPos(hwnd as _, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }

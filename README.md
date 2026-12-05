@@ -18,7 +18,8 @@ through to what is underneath.
 - Highlighter that does not darken where it crosses itself.
 - Eraser that removes whole strokes and shapes.
 - Rectangle, diamond, ellipse, arrow and line, drawn in a hand-sketched style.
-- Text in a handwriting, plain or monospace font, in four sizes.
+- Text in a handwriting, plain or monospace font, in four sizes. Text always
+  sits on top of ink and shapes, whichever was drawn first.
 - Laser pointer: a trail that follows the cursor and fades in a moment.
 - Fading ink: everything you draw disappears after 2, 5 or 10 seconds.
 
@@ -38,8 +39,9 @@ sharp or round corners, and any opacity.
 
 **Stay out of the way**
 
-- Cursor mode makes the overlay click-through: the drawing stays visible and
-  the mouse works on the windows below. The toolbar still responds.
+- Cursor mode makes the overlay click-through: the drawing stays visible, the
+  mouse works on the windows below and the app you were using gets the
+  keyboard back. The toolbar still responds.
 - Ghost mode hides the toolbar as well. A hotkey or the tray icon brings it back.
 - The overlay stays above other windows, including other always-on-top ones.
 - Cursor highlight draws a halo around the mouse pointer for presentations.
@@ -47,6 +49,7 @@ sharp or round corners, and any opacity.
 **And the rest**
 
 - Whiteboard and blackboard: cover the screen with a clean surface to draw on.
+  Going back to cursor mode puts the board away.
 - Screenshots of a region or the whole display, with your drawing in them,
   copied to the clipboard and saved to a folder.
 - 24 quick colours plus your own, picked from a colour picker.
@@ -57,7 +60,8 @@ sharp or round corners, and any opacity.
 ## Hotkeys
 
 The combinations below work everywhere, even while another app has the focus.
-While you are drawing, the letter alone is enough (`P` for the pen).
+While you are drawing, the letter alone is enough (`P` for the pen), except
+for quitting.
 
 | Action | Hotkey | Action | Hotkey |
 | --- | --- | --- | --- |
@@ -82,7 +86,10 @@ the size of the current tool. Pressing the hotkey of the tool you are already
 using returns to cursor mode.
 
 Change any hotkey in **⋯ → Settings**. A hotkey that another app already uses
-is shown in red.
+is shown in red. The other way round, ExoPen's hotkeys are taken system-wide: an
+app that uses the same combination for something else will not receive it while
+ExoPen runs. Give such an action other keys, or press `Backspace` while
+recording to leave it without a hotkey.
 
 ## Install
 
@@ -98,7 +105,8 @@ cargo build --release
 
 The result is a single file, `target\release\exopen.exe`. Run it and a toolbar
 appears at the left edge of the screen; the app also sits in the notification
-area. Settings are kept in `%APPDATA%\ExoPen\settings.json`.
+area. Settings are kept in `%APPDATA%\ExoPen\settings.json`; a file that cannot
+be read is copied to `settings.json.bad` before the defaults replace it.
 
 ```text
 exopen [--display <n>] [--config <file>]

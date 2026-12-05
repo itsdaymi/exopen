@@ -98,12 +98,24 @@ impl Settings {
 
     /// Load settings, falling back to defaults when the file is missing or unreadable.
     pub fn load(path: &Path) -> Self {
-        let mut settings = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str::<Settings>(&text).ok())
-            .unwrap_or_default();
+        let mut settings = match std::fs::read_to_string(path) {
+            Ok(text) => serde_json::from_str::<Settings>(&text).unwrap_or_else(|_| {
+                // The defaults are about to be saved over a file somebody may
+                // have edited by hand; keep a copy of what was there.
+                let _ = std::fs::copy(path, Self::backup_path(path));
+                Settings::default()
+            }),
+            Err(_) => Settings::default(),
+        };
         settings.sanitise();
         settings
+    }
+
+    /// Where a settings file that could not be read is kept: `settings.json.bad`.
+    pub fn backup_path(path: &Path) -> PathBuf {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(".bad");
+        path.with_file_name(name)
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -130,8 +142,11 @@ impl Settings {
         hotkeys::normalise(&mut self.hotkeys);
     }
 
+    /// The folder screenshots go to: the one the user typed, without stray
+    /// spaces around it, or `Pictures/ExoPen`.
     pub fn screenshot_folder(&self) -> PathBuf {
-        self.screenshot_dir.clone().unwrap_or_else(|| {
+        let typed = self.screenshot_dir.as_ref().map(|dir| dir.to_string_lossy().trim().to_owned());
+        typed.filter(|dir| !dir.is_empty()).map(PathBuf::from).unwrap_or_else(|| {
             dirs::picture_dir().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from(".")).join("ExoPen")
         })
     }
@@ -178,6 +193,11 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "{ not json").unwrap();
         assert_eq!(Settings::load(&path), Settings::default());
+        // The unreadable file is kept, so saving the defaults loses nothing.
+        Settings::default().save(&path).unwrap();
+        let backup = Settings::backup_path(&path);
+        assert_eq!(backup.file_name().unwrap(), "settings.json.bad");
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), "{ not json");
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
     }
 
@@ -192,6 +212,14 @@ mod tests {
         assert_eq!(s.hotkeys[&Action::Pen].unwrap().to_string(), "Ctrl+Alt+J");
         assert_eq!(s.hotkeys[&Action::Eraser], Action::Eraser.default_hotkey());
         let _ = std::fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+    }
+
+    #[test]
+    fn screenshot_folder_is_tidied_only_when_used() {
+        let typed = Settings { screenshot_dir: Some("  C:/My Shots ".into()), ..Settings::default() };
+        assert_eq!(typed.screenshot_folder(), PathBuf::from("C:/My Shots"));
+        let blank = Settings { screenshot_dir: Some("   ".into()), ..Settings::default() };
+        assert_eq!(blank.screenshot_folder(), Settings::default().screenshot_folder());
     }
 
     #[test]

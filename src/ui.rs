@@ -222,11 +222,12 @@ pub fn toolbar(app: &mut App, ctx: &egui::Context, screen: Rect) {
         app.open_panel(panel, y);
     }
     if cycle_board {
-        app.board = match app.board {
+        let next = match app.board {
             Board::None => Board::White,
             Board::White => Board::Black,
             Board::Black => Board::None,
         };
+        app.set_board(next, ctx);
     }
 }
 
@@ -778,7 +779,7 @@ fn settings_window(app: &mut App, ctx: &egui::Context, screen: Rect) {
                 // Keep the old binding.
             } else if matches!(key, Key::Backspace | Key::Delete) && mods.is_none() {
                 app.settings.hotkeys.insert(action, None);
-            } else if let Some(hk) = Hotkey::from_press(key, mods) {
+            } else if let Some(hk) = Hotkey::from_press(key, mods, crate::platform::win_key_down()) {
                 // A combination can only belong to one action.
                 for other in Action::ALL {
                     if other != action && app.settings.hotkeys.get(&other) == Some(&Some(hk)) {
@@ -857,8 +858,8 @@ fn settings_body(app: &mut App, ui: &mut Ui, accent: Color32) {
         .desired_width(f32::INFINITY)
         .margin(egui::Margin::symmetric(8, 6));
     if ui.add_enabled(app.settings.screenshot_to_file, edit).changed() {
-        let trimmed = dir.trim();
-        app.settings.screenshot_dir = (!trimmed.is_empty()).then(|| trimmed.into());
+        // Kept exactly as typed (a folder name may contain spaces); it is tidied up when used.
+        app.settings.screenshot_dir = (!dir.is_empty()).then(|| dir.into());
         changed = true;
     }
 

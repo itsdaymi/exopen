@@ -14,7 +14,30 @@ use std::time::Duration;
 /// A rectangle in physical virtual-desktop pixels: `[x0, y0, x1, y1]`.
 pub type ScreenRect = [i32; 4];
 
-const POLL_INTERVAL: Duration = Duration::from_millis(8);
+/// How often the cursor is sampled while it matters: it is near the toolbar
+/// or the cursor highlight is following it.
+const FAST_POLL: Duration = Duration::from_millis(8);
+/// ...and while the cursor is somewhere else on the desktop.
+const SLOW_POLL: Duration = Duration::from_millis(40);
+/// Distance (physical pixels) from a UI region at which fast sampling starts.
+/// A cursor flicked across it faster than that is noticed one slow interval
+/// late at worst, long before anyone can click.
+const NEAR: i32 = 240;
+
+/// What one sample of the cursor found.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct Sample {
+    /// Something the UI cares about changed.
+    changed: bool,
+    /// The next sample should come soon.
+    urgent: bool,
+}
+
+fn distance_to(r: &ScreenRect, x: i32, y: i32) -> i32 {
+    let dx = (r[0] - x).max(x - (r[2] - 1)).max(0);
+    let dy = (r[1] - y).max(y - (r[3] - 1)).max(0);
+    dx.max(dy)
+}
 
 #[derive(Default)]
 struct Shared {
@@ -32,22 +55,31 @@ struct Shared {
 }
 
 impl Shared {
-    /// Sample the cursor once. Returns true if anything the UI cares about changed.
-    fn tick(&self) -> bool {
-        let Some((x, y)) = platform::cursor_pos() else { return false };
-        let down = platform::left_button_down();
+    /// Sample the cursor once.
+    fn tick(&self) -> Sample {
+        let Some((x, y)) = platform::cursor_pos() else { return Sample::default() };
+        self.sample(x, y, platform::left_button_down())
+    }
+
+    fn sample(&self, x: i32, y: i32, down: bool) -> Sample {
         let mut changed = false;
+        let track_motion = self.track_motion.load(Ordering::Relaxed);
+        let mut urgent = track_motion;
 
         if self.track_ui.load(Ordering::Relaxed) {
-            let inside = self
+            let nearest = self
                 .rects
                 .lock()
-                .map(|rects| rects.iter().any(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]))
-                .unwrap_or(false);
+                .ok()
+                .and_then(|rects| rects.iter().map(|r| distance_to(r, x, y)).min())
+                .unwrap_or(i32::MAX);
+            let inside = nearest == 0;
+            urgent |= nearest <= NEAR;
             let was_over = self.over_ui.load(Ordering::Relaxed);
             // Stay "over" while a drag that began on the UI is still in progress,
             // so sliders keep working when the cursor strays outside the panel.
             let over = inside || (was_over && down);
+            urgent |= over;
             if over != was_over {
                 self.over_ui.store(over, Ordering::Relaxed);
                 changed = true;
@@ -58,10 +90,10 @@ impl Shared {
         let moved_y = self.y.swap(y, Ordering::Relaxed) != y;
         let clicked = self.down.swap(down, Ordering::Relaxed) != down;
         let moved = moved_x || moved_y || clicked;
-        if moved && self.track_motion.load(Ordering::Relaxed) {
+        if moved && track_motion {
             changed = true;
         }
-        changed
+        Sample { changed, urgent }
     }
 }
 
@@ -86,10 +118,11 @@ impl Watch {
                         thread::park_timeout(Duration::from_millis(500));
                         continue;
                     }
-                    if worker.tick() {
+                    let sample = worker.tick();
+                    if sample.changed {
                         wake();
                     }
-                    thread::sleep(POLL_INTERVAL);
+                    thread::sleep(if sample.urgent { FAST_POLL } else { SLOW_POLL });
                 }
             })
             .ok();
@@ -139,5 +172,51 @@ impl Drop for Watch {
             t.thread().unpark();
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn watching(rects: Vec<ScreenRect>, track_motion: bool) -> Shared {
+        let shared = Shared::default();
+        *shared.rects.lock().unwrap() = rects;
+        shared.track_ui.store(true, Ordering::Relaxed);
+        shared.track_motion.store(track_motion, Ordering::Relaxed);
+        shared
+    }
+
+    #[test]
+    fn distance_is_zero_inside_and_grows_outside() {
+        let r = [100, 100, 200, 300];
+        assert_eq!(distance_to(&r, 100, 100), 0);
+        assert_eq!(distance_to(&r, 199, 299), 0);
+        assert_eq!(distance_to(&r, 200, 150), 1);
+        assert_eq!(distance_to(&r, 50, 150), 50);
+        assert_eq!(distance_to(&r, 150, 500), 201);
+    }
+
+    #[test]
+    fn sampling_is_relaxed_far_from_the_ui() {
+        let shared = watching(vec![[0, 0, 60, 600]], false);
+        // Far away: nothing changed and there is no hurry.
+        assert_eq!(shared.sample(2000, 300, false), Sample { changed: false, urgent: false });
+        // Getting close: sample quickly, although nothing changed yet.
+        assert_eq!(shared.sample(200, 300, false), Sample { changed: false, urgent: true });
+        // Entering the toolbar wakes the UI.
+        assert_eq!(shared.sample(30, 300, false), Sample { changed: true, urgent: true });
+        assert!(shared.over_ui.load(Ordering::Relaxed));
+        // A drag that began on the toolbar keeps it "over" outside of it.
+        assert_eq!(shared.sample(900, 300, true), Sample { changed: false, urgent: true });
+        assert_eq!(shared.sample(900, 300, false), Sample { changed: true, urgent: false });
+    }
+
+    #[test]
+    fn the_cursor_highlight_follows_every_move() {
+        let shared = watching(Vec::new(), true);
+        assert_eq!(shared.sample(2000, 300, false), Sample { changed: true, urgent: true });
+        assert_eq!(shared.sample(2000, 300, false), Sample { changed: false, urgent: true });
+        assert_eq!(shared.sample(2001, 300, false), Sample { changed: true, urgent: true });
     }
 }

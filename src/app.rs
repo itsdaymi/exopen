@@ -96,6 +96,10 @@ pub struct App {
     display: String,
     display_index: usize,
     pub display_count: usize,
+    /// Position and size of the current display, in physical pixels.
+    display_area: Option<(i32, i32, u32, u32)>,
+    /// When the list of displays was last compared with what is connected.
+    displays_checked: Option<Instant>,
     start_display: Option<usize>,
     wanted_display: Option<usize>,
     placed: bool,
@@ -164,6 +168,8 @@ impl App {
             display: String::new(),
             display_index: 0,
             display_count: 1,
+            display_area: None,
+            displays_checked: None,
             start_display: options.display,
             wanted_display: None,
             placed: false,
@@ -320,10 +326,35 @@ impl App {
             self.canvas.clear_selection();
         }
         self.tool = tool;
-        if tool != Tool::Cursor && self.script.is_none() {
-            // Take keyboard focus so single-key shortcuts and Escape work right away.
+        if tool == Tool::Cursor {
+            // Cursor mode means working with the desktop; a board would only be in the way.
+            self.board = Board::None;
+        } else {
+            self.take_focus(ctx);
+        }
+    }
+
+    /// Take keyboard focus so single-key shortcuts, Escape and typing work
+    /// right away. `sync_window` hands it back when it is no longer needed.
+    fn take_focus(&self, ctx: &egui::Context) {
+        if self.script.is_none() {
+            platform::note_foreground();
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
+    }
+
+    /// Show or hide a board. A board covers the desktop, so there is nothing
+    /// to click through to: start drawing instead of staying in cursor mode.
+    pub fn set_board(&mut self, board: Board, ctx: &egui::Context) {
+        self.board = board;
+        if board != Board::None && self.tool == Tool::Cursor {
+            self.set_tool(Tool::Pen, ctx);
+        }
+    }
+
+    /// Selecting the board that is already up puts it away.
+    fn toggle_board(&mut self, board: Board, ctx: &egui::Context) {
+        self.set_board(if self.board == board { Board::None } else { board }, ctx);
     }
 
     /// Selecting the active tool again returns to the cursor.
@@ -407,8 +438,8 @@ impl App {
                     self.set_tool(Tool::Screenshot, ctx);
                 }
             }
-            Action::Whiteboard => self.board = if self.board == Board::White { Board::None } else { Board::White },
-            Action::Blackboard => self.board = if self.board == Board::Black { Board::None } else { Board::Black },
+            Action::Whiteboard => self.toggle_board(Board::White, ctx),
+            Action::Blackboard => self.toggle_board(Board::Black, ctx),
             Action::FadingInk => {
                 self.settings.fading_ink = !self.settings.fading_ink;
                 self.touch_settings();
@@ -441,7 +472,7 @@ impl App {
                 self.ghost = false;
                 if self.panel != Panel::Settings {
                     self.open_panel(Panel::Settings, 0.0);
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    self.take_focus(ctx);
                 }
             }
             Action::Quit => ctx.send_viewport_cmd(ViewportCommand::Close),
@@ -449,8 +480,40 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// Notice displays that were connected, removed or changed since the
+    /// overlay was placed, and follow the display it is on.
+    fn refresh_displays(&mut self, window: &winit::window::Window) {
+        const EVERY: Duration = Duration::from_secs(1);
+        if !self.placed || self.displays_checked.is_some_and(|at| at.elapsed() < EVERY) {
+            return;
+        }
+        self.displays_checked = Some(Instant::now());
+        let monitors: Vec<_> = window.available_monitors().collect();
+        if monitors.is_empty() {
+            return;
+        }
+        self.display_count = monitors.len();
+        let current = monitors.iter().enumerate().find(|(i, m)| display_key(m, *i) == self.display);
+        match current {
+            Some((index, monitor)) => {
+                self.display_index = index;
+                if self.wanted_display.is_none() && Some(area_of(monitor)) != self.display_area {
+                    // Same display, new resolution or position: fit the overlay to it again.
+                    self.wanted_display = Some(index);
+                }
+            }
+            // The display is gone; `place` falls back to the primary one.
+            None if self.wanted_display.is_none() => {
+                self.start_display = None;
+                self.placed = false;
+            }
+            None => {}
+        }
+    }
+
     /// Put the overlay on a display: at startup and when asked to move.
     fn place(&mut self, window: &winit::window::Window, ctx: &egui::Context) {
+        self.refresh_displays(window);
         if self.placed && self.wanted_display.is_none() {
             return;
         }
@@ -480,7 +543,9 @@ impl App {
         ctx.request_repaint();
         self.display_index = index;
         self.display_count = monitors.len();
-        self.display = monitor.name().unwrap_or_else(|| format!("display-{index}"));
+        self.display_area = Some(area_of(monitor));
+        self.displays_checked = Some(Instant::now());
+        self.display = display_key(monitor, index);
         self.canvas.reset();
         self.hittest = None;
     }
@@ -514,7 +579,10 @@ impl App {
                 self.escape(ctx);
                 continue;
             }
-            if typing {
+            // In cursor mode the keyboard belongs to the apps underneath. The
+            // overlay can still hold the focus for a moment (after a click on
+            // the toolbar, say); a letter typed then must not start a tool.
+            if typing || self.tool == Tool::Cursor {
                 continue;
             }
             let doc = self.docs.entry(self.display.clone()).or_default();
@@ -622,6 +690,17 @@ impl App {
         if self.script.is_some() && !self.script_hittest {
             hit = false;
         }
+        // Once the overlay has nothing left to do with the keyboard, the app
+        // underneath gets it back: a game or a video must not go deaf because
+        // a tool was used, or the toolbar clicked, a moment ago.
+        if !hit
+            && !ctx.egui_wants_keyboard_input()
+            && self.script.is_none()
+            && ctx.input(|i| i.focused)
+            && let Some(hwnd) = window.and_then(hwnd)
+        {
+            platform::give_focus_back(hwnd);
+        }
         if self.hittest != Some(hit)
             && let Some(window) = window
             && window.set_cursor_hittest(hit).is_ok()
@@ -644,11 +723,21 @@ impl App {
         }
         let Some(shot) = self.shot.take() else { return };
         let scale = ctx.pixels_per_point();
-        let area = shot.region.map_or(screen, |b| Rect::from_min_max(pos2(b.min.x, b.min.y), pos2(b.max.x, b.max.y)));
-        let area = area.intersect(screen);
-        let x = origin.0 + ((area.min.x - screen.min.x) * scale).round() as i32;
-        let y = origin.1 + ((area.min.y - screen.min.y) * scale).round() as i32;
-        let (w, h) = ((area.width() * scale).round() as u32, (area.height() * scale).round() as u32);
+        let (x, y, w, h) = match (shot.region, self.display_area) {
+            // The overlay is a pixel short of the display; "the whole display" is not.
+            (None, Some(display)) => display,
+            (region, _) => {
+                let area =
+                    region.map_or(screen, |b| Rect::from_min_max(pos2(b.min.x, b.min.y), pos2(b.max.x, b.max.y)));
+                let area = area.intersect(screen);
+                (
+                    origin.0 + ((area.min.x - screen.min.x) * scale).round() as i32,
+                    origin.1 + ((area.min.y - screen.min.y) * scale).round() as i32,
+                    (area.width() * scale).round() as u32,
+                    (area.height() * scale).round() as u32,
+                )
+            }
+        };
         let captured = platform::capture_screen(x, y, w, h);
 
         if shot.hide_ui && self.tool == Tool::Screenshot {
@@ -713,6 +802,17 @@ impl App {
     }
 }
 
+/// The name a display's drawing is filed under.
+fn display_key(monitor: &winit::monitor::MonitorHandle, index: usize) -> String {
+    monitor.name().unwrap_or_else(|| format!("display-{index}"))
+}
+
+/// A display's position and size in physical pixels.
+fn area_of(monitor: &winit::monitor::MonitorHandle) -> (i32, i32, u32, u32) {
+    let (at, size) = (monitor.position(), monitor.size());
+    (at.x, at.y, size.width, size.height)
+}
+
 /// The native handle of the overlay window.
 fn hwnd(window: &winit::window::Window) -> Option<isize> {
     use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -748,8 +848,7 @@ impl eframe::App for App {
         }
         while let Ok(result) = self.shot_rx.try_recv() {
             match result {
-                Ok(message) => self.toast(message),
-                Err(e) => self.toast(format!("Screenshot failed: {e}")),
+                Ok(message) | Err(message) => self.toast(message),
             }
         }
     }

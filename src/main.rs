@@ -86,6 +86,8 @@ fn main() -> eframe::Result {
         return Ok(());
     };
 
+    // Whatever has the keyboard now gets it back whenever the overlay is done with it.
+    platform::note_foreground();
     let logo = brand::logo(64);
     let icon = egui::IconData { rgba: logo.rgba, width: logo.size, height: logo.size };
     let native = eframe::NativeOptions {

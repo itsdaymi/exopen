@@ -2,7 +2,6 @@
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub struct Job {
     /// Tightly packed RGBA rows.
@@ -23,41 +22,9 @@ pub fn save_png(path: &Path, pixels: &[u8], width: u32, height: u32) -> Result<(
 }
 
 /// `ExoPen 2026-01-31 14.05.09.png`, built from the local wall clock.
-fn file_name(now: SystemTime) -> String {
-    let secs = now.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    let (y, mo, d, h, mi, s) = civil_from_unix(secs as i64 + local_offset_seconds());
+fn file_name() -> String {
+    let (y, mo, d, h, mi, s) = crate::platform::local_time();
     format!("ExoPen {y:04}-{mo:02}-{d:02} {h:02}.{mi:02}.{s:02}.png")
-}
-
-/// Seconds to add to UTC to get local time.
-fn local_offset_seconds() -> i64 {
-    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
-    /// Return value of `GetTimeZoneInformation` while daylight saving time is in effect.
-    const TIME_ZONE_ID_DAYLIGHT: u32 = 2;
-    // SAFETY: `info` is a valid, writable TIME_ZONE_INFORMATION; all-zero is a valid bit pattern for it.
-    unsafe {
-        let mut info: TIME_ZONE_INFORMATION = std::mem::zeroed();
-        let id = GetTimeZoneInformation(&mut info);
-        let bias = info.Bias + if id == TIME_ZONE_ID_DAYLIGHT { info.DaylightBias } else { info.StandardBias };
-        -(bias as i64) * 60
-    }
-}
-
-/// Convert seconds since the Unix epoch to (year, month, day, hour, minute, second).
-fn civil_from_unix(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400);
-    // Days-to-civil algorithm by Howard Hinnant.
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    (year, month, day, rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
 /// Pick a path in `folder` that does not overwrite an existing file.
@@ -70,25 +37,45 @@ fn unique_path(folder: &Path, name: &str) -> PathBuf {
     (2..).map(|n| folder.join(format!("{stem} ({n}).png"))).find(|p| !p.exists()).unwrap_or(first)
 }
 
+/// Sum up what happened to a screenshot. Each destination is reported on its
+/// own, so a busy clipboard does not hide that the file was saved (or the
+/// other way round). `Err` means at least one destination failed.
+fn report(copied: Option<Result<(), String>>, saved: Option<Result<PathBuf, String>>) -> Result<String, String> {
+    let mut done = Vec::new();
+    let mut failed = Vec::new();
+    match copied {
+        Some(Ok(())) => done.push("copied to clipboard".to_owned()),
+        Some(Err(e)) => failed.push(format!("could not copy to the clipboard ({e})")),
+        None => {}
+    }
+    match saved {
+        Some(Ok(folder)) => done.push(format!("saved to {}", folder.display())),
+        Some(Err(e)) => failed.push(format!("could not save ({e})")),
+        None => {}
+    }
+    match (done.is_empty(), failed.is_empty()) {
+        (_, true) => Ok(format!("Screenshot {}", done.join(" · "))),
+        (true, false) => Err(format!("Screenshot failed: {}", failed.join(" · "))),
+        (false, false) => Err(format!("Screenshot {}, but {}", done.join(" · "), failed.join(" · "))),
+    }
+}
+
 impl Job {
-    /// Deliver the image. Returns a short message for the user.
+    /// Deliver the image. Returns a short message for the user either way.
     pub fn run(self) -> Result<String, String> {
-        let mut done = Vec::new();
-        if self.to_clipboard {
+        let copied = self.to_clipboard.then(|| {
             let image = arboard::ImageData {
                 width: self.width as usize,
                 height: self.height as usize,
                 bytes: Cow::Borrowed(&self.pixels),
             };
-            arboard::Clipboard::new().and_then(|mut c| c.set_image(image)).map_err(|e| format!("clipboard: {e}"))?;
-            done.push("copied to clipboard".to_owned());
-        }
-        if let Some(folder) = &self.folder {
-            let path = unique_path(folder, &file_name(SystemTime::now()));
-            save_png(&path, &self.pixels, self.width, self.height)?;
-            done.push(format!("saved to {}", folder.display()));
-        }
-        Ok(format!("Screenshot {}", done.join(" · ")))
+            arboard::Clipboard::new().and_then(|mut c| c.set_image(image)).map_err(|e| e.to_string())
+        });
+        let saved = self.folder.as_ref().map(|folder| {
+            let path = unique_path(folder, &file_name());
+            save_png(&path, &self.pixels, self.width, self.height).map(|()| folder.clone())
+        });
+        report(copied, saved)
     }
 }
 
@@ -97,13 +84,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn civil_dates_are_correct() {
-        assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
-        // 2024-02-29 23:59:59 UTC, a leap day.
-        assert_eq!(civil_from_unix(1_709_251_199), (2024, 2, 29, 23, 59, 59));
-        assert_eq!(civil_from_unix(1_709_251_200), (2024, 3, 1, 0, 0, 0));
-        // 2026-12-05 16:30:00 UTC.
-        assert_eq!(civil_from_unix(1_796_488_200), (2026, 12, 5, 16, 30, 0));
+    fn each_destination_is_reported_on_its_own() {
+        let folder = PathBuf::from("shots");
+        assert_eq!(report(Some(Ok(())), None).unwrap(), "Screenshot copied to clipboard");
+        assert_eq!(
+            report(Some(Ok(())), Some(Ok(folder.clone()))).unwrap(),
+            "Screenshot copied to clipboard · saved to shots"
+        );
+        // A clipboard that is busy must not hide that the file was written.
+        let partial = report(Some(Err("busy".into())), Some(Ok(folder))).unwrap_err();
+        assert!(partial.starts_with("Screenshot saved to shots, but could not copy"), "{partial}");
+        let none = report(Some(Err("busy".into())), Some(Err("disk full".into()))).unwrap_err();
+        assert!(none.starts_with("Screenshot failed: ") && none.contains("busy") && none.contains("disk full"));
+    }
+
+    #[test]
+    fn file_names_carry_the_local_time() {
+        let name = file_name();
+        assert!(name.starts_with("ExoPen 20") && name.ends_with(".png"), "{name}");
+        assert_eq!(name.len(), "ExoPen 2026-01-31 14.05.09.png".len());
     }
 
     #[test]
